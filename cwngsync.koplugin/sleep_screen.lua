@@ -1,3 +1,4 @@
+local Worker = require("cwng_network_worker")
 -- SPDX-License-Identifier: GPL-3.0-or-later
 -- One local takeover, tied to server/account/device. Nothing runs at suspend.
 local Device = require("device")
@@ -365,4 +366,6 @@ function Sleep:syncSleepScreen()
     end
     return called and success, reason
 end
+Sleep.syncSleepScreen = Worker.start(Sleep.syncSleepScreen)
+
 return Sleep

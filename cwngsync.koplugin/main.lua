@@ -1,3 +1,4 @@
+local Worker = require("cwng_network_worker")
 local BookList = require("ui/widget/booklist")
 local ConfirmBox = require("ui/widget/confirmbox")
 local Delivery = require("delivery")
@@ -809,7 +810,6 @@ function CWNGSync:doLogin(username, password, menu)
         service_url = self.settings.server .. "/kosync",
         service_spec = self.path .. "/api.json"
     }
-    Device:setIgnoreInput(true)
     local ok, status, body, reason = pcall(client.authorize, client, username, password)
     if ok and reason == nil then
         ServerCapabilities.remember(self.settings, body)
@@ -827,11 +827,9 @@ function CWNGSync:doLogin(username, password, menu)
                 text = _("An unknown error occurred while logging in."),
             })
         end
-        Device:setIgnoreInput(false)
         return
     elseif status then
         if username ~= self.settings.username and self.restoreSleepScreen and not self:restoreSleepScreen() then
-            Device:setIgnoreInput(false)
             return
         end
         self.settings.username = username
@@ -847,7 +845,6 @@ function CWNGSync:doLogin(username, password, menu)
             text = getBodyMessage(body, _("Unknown server error")),
         })
     end
-    Device:setIgnoreInput(false)
 end
 
 function CWNGSync:logout(menu)
@@ -2128,6 +2125,8 @@ function CWNGSync:getProgress(ensure_networking, interactive)
         service_spec = self.path .. "/api.json"
     }
     local current_file = self:getCurrentDocumentFile()
+    local opened_document = self.ui.document
+    local requested_page = self.ui:getCurrentPage()
     logger.dbg("CWNGSync: [Pull] start for", current_file)
     local doc_digest = self:getDocumentDigest()
     if not doc_digest then
@@ -2148,6 +2147,10 @@ function CWNGSync:getProgress(ensure_networking, interactive)
         Device.model,
         self.device_id,
         function(ok, body)
+            -- The reader can change books or turn a page while the request runs.
+            if require("apps/reader/readerui").instance ~= self.ui
+                or self.ui.document ~= opened_document
+                or self.ui:getCurrentPage() ~= requested_page then return end
             logger.dbg("CWNGSync: [Pull] progress for", current_file)
             logger.dbg("CWNGSync: ok:", ok, "body:", body)
 
@@ -2653,6 +2656,8 @@ end
 -- The library folder, setup and automatic sync live in their own files; their
 -- functions become plugin methods. A name defined twice is a load error, not a
 -- silent override.
+CWNGSync.doLogin = Worker.start(CWNGSync.doLogin)
+
 for _, mixin in ipairs({ LibraryRuntime, SetupFlow, AutoSync, SleepScreen }) do
     for key, value in pairs(mixin) do
         if type(value) == "function" and key:sub(1, 1) ~= "_" then
