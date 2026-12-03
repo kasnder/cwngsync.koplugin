@@ -1,3 +1,4 @@
+dofile("fixtures/inline_worker.lua")
 -- Real runtime module, actual atomic settings/image files, bounded PNG decode,
 -- with faults at transport, file publication, fsync and recovery seams.
 package.path = "../?.lua;" .. package.path

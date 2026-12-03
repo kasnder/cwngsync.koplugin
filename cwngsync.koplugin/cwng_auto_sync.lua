@@ -195,6 +195,7 @@ function AutoSync:queueOpenBook(with_annotations, on_done, explicit)
     end
     local queue = self:readPending()
     entry.owner = self:accountOwner()
+    if self.pending_pull and self.pending_pull.document == entry.document then entry.awaiting_pull = true end
     Pending.record(queue, entry)
     self:writePending(queue)
     if NetworkMgr:isConnected() then
@@ -330,56 +331,58 @@ function AutoSync:deliverPending(client, entry, done)
     continue()
 end
 
+-- A manual pull can arrive while a different plugin instance is uploading.
+function AutoSync:afterActiveFlush(callback)
+    if not shared.flushing then return false end
+    table.insert(shared.flushing, callback)
+    return true
+end
+
 -- Deliver everything queued, one request at a time. on_done(ok, reason).
 function AutoSync:flushPending(on_done)
+    if shared.flushing then
+        if on_done then table.insert(shared.flushing, on_done) end
+        return
+    end
+    local waiters = {}
+    if on_done then table.insert(waiters, on_done) end
+    shared.flushing = waiters
     local function finish(ok, reason)
-        if on_done then on_done(ok, reason) end
+        shared.flushing = nil
+        for _, callback in ipairs(waiters) do
+            local called, err = pcall(callback, ok, reason)
+            if not called then logger.warn("CWNGSync: flush callback failed", err) end
+        end
     end
     if not self:isConfigured() then return finish(false, "not connected") end
-    -- A run whose callbacks never came back (a request lost in a suspend)
-    -- must not hold the queue forever.
-    if shared.flushing and os.time() - (shared.flushing_since or 0) < 120 then return finish(true) end
-    local queue = self:readPending()
-    local dropped = Pending.dropOtherAccounts(queue, self:accountOwner())
-    if dropped > 0 then
-        logger.info("CWNGSync: dropped", dropped, "unsent captures from a previous account")
-        self:writePending(queue)
-    end
-    local documents = {}
-    for document, entry in pairs(queue) do
-        if type(entry) == "table" then documents[#documents + 1] = document end
-    end
-    if #documents == 0 then return finish(true) end
-    if not NetworkMgr:isConnected() then return finish(false, "offline") end
-
-    shared.flushing = true
-    shared.flushing_since = os.time()
-    local client = self:newSyncClient()
-    local index = 0
+    local owner = self:accountOwner()
+    local client
     local function nextEntry()
-        index = index + 1
-        local document = documents[index]
-        if not document then
-            shared.flushing = false
-            return finish(true)
-        end
-        local entry = queue[document]
-        local seq = entry.seq
-        local delivered, err = pcall(self.deliverPending, self, client, entry, function(ok, reason)
-            if not ok then
-                shared.flushing = false
-                logger.info("CWNGSync: queued sync kept for later:", reason)
-                return finish(false, reason)
+        if self:accountOwner() ~= owner then return finish(false, "account changed") end
+        local queue = self:readPending()
+        if Pending.dropOtherAccounts(queue, owner) > 0 then self:writePending(queue) end
+        for document, entry in pairs(queue) do
+            if type(entry) == "table" and not entry.awaiting_pull then
+                if not NetworkMgr:isConnected() then return finish(false, "offline") end
+                if not client then
+                    local ok, value = pcall(self.newSyncClient, self)
+                    if not ok then return finish(false, tostring(value)) end
+                    client = value
+                end
+                local seq = entry.seq
+                local called, err = pcall(self.deliverPending, self, client, entry, function(ok, reason)
+                    if not ok then return finish(false, reason) end
+                    local current = self:readPending()
+                    if self:accountOwner() == owner and Pending.settle(current, document, seq) then
+                        self:writePending(current)
+                    end
+                    UIManager:nextTick(nextEntry)
+                end)
+                if not called then finish(false, tostring(err)) end
+                return
             end
-            local current = self:readPending()
-            if Pending.settle(current, document, seq) then self:writePending(current) end
-            UIManager:nextTick(nextEntry)
-        end)
-        if not delivered then
-            shared.flushing = false
-            logger.warn("CWNGSync: queued sync failed", err)
-            finish(false, tostring(err))
         end
+        finish(true)
     end
     nextEntry()
 end
@@ -418,8 +421,8 @@ function AutoSync:onDeviceOnline(force)
     local library = self:libraryEnabled()
     if not auto and not library then return end
     self:syncSleepScreen()
-    self:flushPending(function()
-        if auto and self:hasCurrentDocument() then
+    self:flushPending(function(ok)
+        if ok and auto and self:hasCurrentDocument() then
             self:getProgress(false, false)
         end
         if library then self:syncLibrary({}) end
@@ -462,7 +465,7 @@ function AutoSync:syncEverythingNow()
                     timeout = 5,
                 })
             end
-            if self:hasCurrentDocument() then
+            if ok and self:hasCurrentDocument() then
                 self:getProgress(false, false)
                 if self.settings.sync_annotations then self:syncAnnotations(false) end
             end
