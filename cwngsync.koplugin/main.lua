@@ -310,8 +310,8 @@ function CWNGSync:onReaderReady()
     -- Only when already online: opening a book never asks for Wi-Fi.
     if self.settings.auto_sync and self:isConfigured() and NetworkMgr:isConnected() then
         UIManager:nextTick(function()
-            self:flushPending(function(ok)
-                if ok then self:getProgress(false, false) end
+            self:flushPending(function(ok, reason)
+                if ok or reason == "position awaiting comparison" then self:getProgress(false, false) end
                 if self.settings.sync_annotations then self:syncAnnotations(false) end
                 -- Check for books sent from the website while reading.
                 self:syncDeviceCapabilities(false, false)
@@ -689,24 +689,26 @@ end
 
 function CWNGSync:setServer(server)
     logger.dbg("CWNGSync: Setting server to:", server)
-    if server == "" then
-        if self.restoreSleepScreen and not self:restoreSleepScreen() then return end
-        self.settings.server = nil
-        self:checkBuiltinProgressSync()
-        return
-    end
-    -- Stored the way setup stores it, so the same server typed with a slash
-    -- at the end is still the same server.
-    local normalized = Setup.normalizeServer(server)
-    if not normalized then
+    local normalized = server ~= "" and Setup.normalizeServer(server) or nil
+    if server ~= "" and not normalized then
         UIManager:show(InfoMessage:new{
             text = T(_("%1 is not a server address. Type it like books.example.com or http://192.168.1.20:8083."), server),
         })
         return
     end
-    if normalized ~= self.settings.server and self.restoreSleepScreen and not self:restoreSleepScreen() then return end
+    if normalized == self.settings.server then return end
+    if self.restoreSleepScreen and not self:restoreSleepScreen() then return end
+    if self:isConfigured() then self:readPending() end -- bind legacy captures before switching
+    self.pending_pull = nil
+    self.settings.username, self.settings.password = nil, nil
+    ServerCapabilities.remember(self.settings, nil)
     self.settings.server = normalized
-    UIManager:nextTick(function() self:checkBuiltinProgressSync() end)
+    self.last_typed_server = normalized
+    G_reader_settings:saveSetting(self.settings_key, self.settings)
+    G_reader_settings:flush()
+    self:registerEvents()
+    self:checkBuiltinProgressSync()
+    if normalized then self:showConnectChoices() end
 end
 
 function CWNGSync:checkBuiltinProgressSync()
@@ -806,11 +808,13 @@ function CWNGSync:doLogin(username, password, menu)
         return
     end
     local CWNGSyncClient = require("CWNGSyncClient")
+    local server = self.settings.server
     local client = CWNGSyncClient:new{
         service_url = self.settings.server .. "/kosync",
         service_spec = self.path .. "/api.json"
     }
     local ok, status, body, reason = pcall(client.authorize, client, username, password)
+    if self.settings.server ~= server then return end
     if ok and reason == nil then
         ServerCapabilities.remember(self.settings, body)
         G_reader_settings:saveSetting(self.settings_key, self.settings)
@@ -848,6 +852,7 @@ function CWNGSync:doLogin(username, password, menu)
 end
 
 function CWNGSync:logout(menu)
+    if self:isConfigured() then self:readPending() end
     if self.restoreSleepScreen and not self:restoreSleepScreen() then return end
     self.settings.password = nil
     ServerCapabilities.remember(self.settings, nil)
@@ -2147,7 +2152,7 @@ function CWNGSync:getProgress(ensure_networking, interactive)
         end
         return
     end
-    local request = { document = doc_digest }
+    local request = { document = doc_digest, baseline = self:getLastProgress() }
     self.pending_pull = request
     local owner = self:accountOwner()
     local function stillOpen()
@@ -2183,6 +2188,7 @@ function CWNGSync:getProgress(ensure_networking, interactive)
             logger.dbg("CWNGSync: ok:", ok, "body:", body)
 
             if not ok or not body then
+                request.failed = true
                 if not ok and reason == "HTTP 404" then release(false) end
                 logger.dbg("CWNGSync: [Pull] end for", current_file, "with failure")
                 if interactive then

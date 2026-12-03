@@ -197,10 +197,62 @@ do
     acknowledge(true)
     assert(#sent==2 and #completions==0)
     acknowledge(true)
-    assert(completions[1] and completions[2] and q.held and not q.a and not q.b)
+    assert(#completions==2 and completions[1]==false and completions[2]==false and q.held and not q.a and not q.b)
     q.held.awaiting_pull=nil
     plugin:flushPending(waiter)
     plugin:flushPending(waiter)
     acknowledge(false,"timeout")
     assert(#completions==4 and not completions[3] and not completions[4] and q.held)
+end
+
+-- No open book: a failed comparison stays durable and is retried on reconnect.
+do
+    local entry = {owner="O", document="A", file="A.epub", seq=1, progress="here",
+        percentage=.4, awaiting_pull=true, pull_baseline="start"}
+    local queue = { A=entry }
+    local mock = {}
+    local plugin = setmetatable({
+        settings={username="reader",password="test"}, isConfigured=function() return true end,
+        accountOwner=function() return "O" end, readPending=function() return queue end,
+        writePending=function(_,value) queue=value end, newSyncClient=function() return mock end,
+    }, {__index=AutoSync})
+    local outcome
+    local function flush() plugin:flushPending(function(ok,why) outcome={ok,why} end,true) end
+    function mock:get_progress(_,_,_,_,_,cb) cb(false,nil,"timeout") end
+    flush()
+    assert(outcome[1]==false and queue.A.awaiting_pull)
+    function mock:get_progress(_,_,_,_,_,cb) cb(true,{progress="start",percentage=.1}) end
+    local uploaded
+    function mock:update_progress(_,_,_,pos,_,_,_,cb) uploaded=pos; cb(true) end
+    flush()
+    assert(outcome[1] and uploaded=="here" and not queue.A)
+    queue.A=entry
+    entry.awaiting_pull=true
+    function mock:get_progress(_,_,_,_,_,cb) cb(true,{progress="another",percentage=.8}) end
+    package.loaded["ui/widget/confirmbox"]={new=function(_,options) return options end}
+    local prompt
+    package.loaded["ui/uimanager"].show=function(_,dialog) prompt=dialog end
+    uploaded=nil
+    flush()
+    assert(not outcome[1] and outcome[2]=="position awaiting choice" and queue.A and not uploaded)
+    prompt.cancel_callback()
+    assert(not queue.A and not uploaded)
+end
+
+-- Preserve identical document IDs in different queues across account switches.
+do
+    local values={}
+    G_reader_settings={readSetting=function(_,k) return values[k] end,
+        saveSetting=function(_,k,v) values[k]=v end,delSetting=function(_,k) values[k]=nil end,
+        flush=function() end}
+    local owner="server-a|reader"
+    local plugin=setmetatable({accountOwner=function() return owner end,
+        isConfigured=function() return true end},{__index=AutoSync})
+    values.cwngsync_pending={book={document="book",progress="old"}}
+    assert(plugin:readPending().book.owner==owner)
+    owner="server-b|reader"
+    assert(not plugin:readPending().book)
+    plugin:writePending({book={document="book",progress="new",owner=owner}})
+    owner="server-a|reader"
+    assert(plugin:readPending().book.progress=="old")
 end
