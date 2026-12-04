@@ -273,6 +273,8 @@ local function runBackground(plugin, sync)
         end
         local json = require("json")
         local started_worker, worker_pid = pcall(ffiUtil.runInSubProcess, function()
+            -- See cwng_network_worker.lua: a collection here copies the heap.
+            collectgarbage("stop")
             local success, result, reason, reported = task()
             local encoded = json.encode({ success = success, result = result, reason = reason, reported = reported })
             local file = io.open(result_path, "wb")

@@ -1144,6 +1144,14 @@ function Runtime:noteDelivered(installed)
     end
 end
 
+-- Library books being downloaded because the reader opened them, by path.
+local downloading = {}
+
+local function readerInstance()
+    local ReaderUI = package.loaded["apps/reader/readerui"]
+    return ReaderUI and ReaderUI.instance
+end
+
 local function manifestTitle(state, book_id, path)
     for _, entry in ipairs(state.manifest or {}) do
         if entry.book_id == book_id and type(entry.title) == "string" then return entry.title end
@@ -1164,13 +1172,24 @@ function Runtime:openLibraryPlaceholder(file, open_real)
         return false
     end
     local title = manifestTitle(state, book_id, file)
+    -- The download runs in the background, so the cover can be tapped again
+    -- while it does: that tap is the same request, not a second download.
+    if downloading[file] then return true end
     NetworkMgr:runWhenConnected(Worker.start(function()
+        if downloading[file] then return end
+        downloading[file] = true
+        local reader_before = readerInstance()
         local message = InfoMessage:new{ text = T(_("Downloading %1…"), title) }
         UIManager:show(message)
         UIManager:forceRePaint()
-        local ok, reason = self:downloadLibraryBook(book_id, file, title)
+        local done, ok, reason = pcall(self.downloadLibraryBook, self, book_id, file, title)
+        downloading[file] = nil
+        if not done then ok, reason = false, reason end
         UIManager:close(message)
-        if ok then
+        if ok and readerInstance() ~= reader_before then
+            -- The reader opened another book meanwhile; do not take it away.
+            UIManager:show(InfoMessage:new{ text = T(_("%1 is downloaded."), title), timeout = 3 })
+        elseif ok then
             open_real(file)
             -- With auto sync on, opening the book reports the inventory already.
             if not self.settings.auto_sync then
@@ -1244,12 +1263,18 @@ function Runtime:rescueOpenedPlaceholder()
     UIManager:nextTick(function()
         ui:onClose()
         NetworkMgr:runWhenConnected(Worker.start(function()
+            if downloading[file] then return end
+            downloading[file] = true
             local message = InfoMessage:new{ text = T(_("Downloading %1…"), title) }
             UIManager:show(message)
             UIManager:forceRePaint()
-            local ok, reason = self:downloadLibraryBook(book_id, file, title)
+            local done, ok, reason = pcall(self.downloadLibraryBook, self, book_id, file, title)
+            downloading[file] = nil
+            if not done then ok, reason = false, reason end
             UIManager:close(message)
-            if ok then
+            if ok and readerInstance() then
+                UIManager:show(InfoMessage:new{ text = T(_("%1 is downloaded."), title), timeout = 3 })
+            elseif ok then
                 local ReaderUI = require("apps/reader/readerui")
                 local original = ReaderUI._cwngsync_original_showReader or ReaderUI.showReader
                 original(ReaderUI, file)
