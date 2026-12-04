@@ -795,3 +795,15 @@ msgstr ""
 #: cwng_library_runtime.lua
 msgid "%1 is downloaded."
 msgstr ""
+
+#: cwng_auto_sync.lua
+msgid "Reading position for %1: this device %2%, server %3%."
+msgstr ""
+
+#: cwng_auto_sync.lua
+msgid "Use this device's position"
+msgstr ""
+
+#: cwng_auto_sync.lua
+msgid "Keep server position"
+msgstr ""

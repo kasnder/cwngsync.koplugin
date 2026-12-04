@@ -54,7 +54,7 @@ local function pull(opts)
     local page = 1
     local ui = {document={}, getCurrentPage=function() return page end}
     local reader = {instance=ui}
-    local queue = {}
+    local queue = opts.queue or {}
     local env = {
         pcall = pcall, type = type, tonumber = tonumber, require = function(name)
             if name == "apps/reader/readerui" then return reader end
@@ -124,6 +124,7 @@ local function pull(opts)
     seen.turn=function() page=page+1; queue.digest={owner="owner",awaiting_pull=true,percentage=0.01} end
     seen.close=function() reader.instance=nil end
     seen.pending=function() return queue.digest end
+    seen.plugin=plugin
     return seen
 end
 
@@ -241,3 +242,23 @@ local closed=delayed()
 closed.close()
 closed.choice.ok_callback()
 assert(not closed.synced_to and closed.pending().awaiting_pull)
+
+-- A position this device cannot go to leaves nothing to choose between: what
+-- was read meanwhile is released for sending instead of held.
+do
+    local queue = { digest = { owner = "owner", awaiting_pull = true, percentage = 0.2, progress = "local" } }
+    local seen = pull{ remote = { percentage = 7, progress = "" }, local_percent = 0.2,
+        local_progress = "local", queue = queue }
+    assert(seen.plugin.pending_pull == nil, "the pull is finished")
+    assert(not queue.digest.awaiting_pull, "the queued position is no longer held")
+end
+
+-- An answer that is not a position at all counts as a failed pull, so the
+-- next push retries the comparison instead of being held until reconnecting.
+do
+    local seen = pull{ remote = "{not json", local_percent = 0.2, local_progress = "local" }
+    assert(seen.plugin.pending_pull and seen.plugin.pending_pull.failed, "unreadable JSON is a failed pull")
+    seen = pull{ remote = true, local_percent = 0.2, local_progress = "local" }
+    assert(seen.plugin.pending_pull and seen.plugin.pending_pull.failed, "a body that is not a table is a failed pull")
+end
+print("unusable pull answers tests passed")
