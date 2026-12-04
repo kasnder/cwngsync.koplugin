@@ -27,7 +27,7 @@ local c=setmetatable({client=stub},{__index=client})
 local done=0
 c:update_progress('u','p','hash','loc',0.42,'device','id',function(ok,body) assert(ok and body.percent==0.42 and ffi.C.getpid()==pid);done=done+1 end,123)
 c:get_progress('u','p','hash','device','id',function(ok,body) assert(ok and body.progress=='saved' and body.document=='hash');done=done+1 end)
-require('cwng_network_worker').start(function()local ok,b=c:authorize('u','p');assert(ok and b.authenticated);done=done+1 end)()
+require('cwng_network_worker').start(function()local ok,b=require('cwng_network_worker').await(function() return c:authorize('u','p') end);assert(ok and b.authenticated);done=done+1 end)()
 assert(done==0 and holds==3)
 local responsive=false
 ui:scheduleIn(0,function()assert(done==0);responsive=true end)

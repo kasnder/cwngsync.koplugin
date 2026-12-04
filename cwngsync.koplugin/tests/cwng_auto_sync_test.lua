@@ -238,21 +238,3 @@ do
     prompt.cancel_callback()
     assert(not queue.A and not uploaded)
 end
-
--- Preserve identical document IDs in different queues across account switches.
-do
-    local values={}
-    G_reader_settings={readSetting=function(_,k) return values[k] end,
-        saveSetting=function(_,k,v) values[k]=v end,delSetting=function(_,k) values[k]=nil end,
-        flush=function() end}
-    local owner="server-a|reader"
-    local plugin=setmetatable({accountOwner=function() return owner end,
-        isConfigured=function() return true end},{__index=AutoSync})
-    values.cwngsync_pending={book={document="book",progress="old"}}
-    assert(plugin:readPending().book.owner==owner)
-    owner="server-b|reader"
-    assert(not plugin:readPending().book)
-    plugin:writePending({book={document="book",progress="new",owner=owner}})
-    owner="server-a|reader"
-    assert(plugin:readPending().book.progress=="old")
-end

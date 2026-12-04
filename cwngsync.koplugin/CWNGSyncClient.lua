@@ -1,8 +1,7 @@
 local Worker = require("cwng_network_worker")
-local UIManager = require("ui/uimanager")
 local logger = require("logger")
 local socketutil = require("socketutil")
-local _ = require("gettext")
+local _ = require("cwng_l10n")
 
 -- Push/Pull
 local PROGRESS_TIMEOUTS = { 2,  5 }
@@ -114,21 +113,6 @@ end
 -- failure going unreported again.
 CWNGSyncClient._reportOutcome = finish
 
-local function dispatch(operation, callback, label)
-    Worker.start(function()
-        local ok, response = pcall(Worker.await, function()
-            local called, res = pcall(operation)
-            if not called then return { failure = describeFailure(res) } end
-            return { status = res.status, body = res.body }
-        end)
-        if ok and response.failure then
-            finish(callback, false, response.failure, label)
-        else
-            finish(callback, ok, response, label)
-        end
-    end)()
-end
-
 function CWNGSyncClient:new(o)
     if o == nil then o = {} end
     setmetatable(o, self)
@@ -225,6 +209,22 @@ function CWNGSyncClient:authorize(username, password)
     end
 end
 
+local function performRequest(self, operation, timeouts, callback, label, inline)
+    local function request()
+        socketutil:set_timeout(timeouts[1], timeouts[2])
+        local ok, response = pcall(operation)
+        socketutil:reset_timeout()
+        if not ok then return { failure = describeFailure(response) } end
+        return { status = response.status, body = response.body }
+    end
+    local function complete(ok, response)
+        if ok and response.failure then finish(callback, false, response.failure, label)
+        else finish(callback, ok, response, label) end
+    end
+    if inline then return complete(pcall(request)) end
+    Worker.start(function() complete(pcall(Worker.await, request)) end)()
+end
+
 function CWNGSyncClient:update_progress(
         username,
         password,
@@ -234,7 +234,8 @@ function CWNGSyncClient:update_progress(
         device,
         device_id,
         callback,
-        timestamp)
+        timestamp,
+        inline)
     self.client:reset_middlewares()
     self.client:enable("Format.JSON")
     self.client:enable("GinClient")
@@ -242,10 +243,8 @@ function CWNGSyncClient:update_progress(
         username = username,
         password = password,
     })
-    -- Set *very* tight timeouts to avoid blocking for too long...
     self.client:enable("CWNGDeviceHeaders", { device = device, device_id = device_id })
-    socketutil:set_timeout(PROGRESS_TIMEOUTS[1], PROGRESS_TIMEOUTS[2])
-    dispatch(function()
+    performRequest(self, function()
         return self.client:update_progress({
             document = document,
             progress = tostring(progress),
@@ -254,8 +253,7 @@ function CWNGSyncClient:update_progress(
             device_id = device_id,
             timestamp = timestamp or os.time(),
         })
-    end, callback, "CWNGSyncClient:update_progress")
-    socketutil:reset_timeout()
+    end, PROGRESS_TIMEOUTS, callback, "CWNGSyncClient:update_progress", inline)
 end
 
 function CWNGSyncClient:get_progress(
@@ -264,7 +262,8 @@ function CWNGSyncClient:get_progress(
         document,
         device,
         device_id,
-        callback)
+        callback,
+        inline)
     self.client:reset_middlewares()
     self.client:enable("Format.JSON")
     self.client:enable("GinClient")
@@ -272,9 +271,8 @@ function CWNGSyncClient:get_progress(
         username = username,
         password = password,
     })
-    socketutil:set_timeout(PROGRESS_TIMEOUTS[1], PROGRESS_TIMEOUTS[2])
     self.client:enable("CWNGDeviceHeaders", { device = device, device_id = device_id })
-    dispatch(function()
+    performRequest(self, function()
         return self.client:get_progress({
             document = document,
             -- Tell the server this build can act on a percentage with no
@@ -284,8 +282,7 @@ function CWNGSyncClient:get_progress(
             -- this device into web-reader and Kobo positions.
             position_kinds = "locator,percentage",
         })
-    end, callback, "CWNGSyncClient:get_progress")
-    socketutil:reset_timeout()
+    end, PROGRESS_TIMEOUTS, callback, "CWNGSyncClient:get_progress", inline)
 end
 
 function CWNGSyncClient:report_inventory(
@@ -297,8 +294,7 @@ function CWNGSyncClient:report_inventory(
         username = username,
         password = password,
     })
-    socketutil:set_timeout(INVENTORY_TIMEOUTS[1], INVENTORY_TIMEOUTS[2])
-    dispatch(function()
+    performRequest(self, function()
         return self.client:report_inventory({
             device = device,
             device_id = device_id,
@@ -306,8 +302,7 @@ function CWNGSyncClient:report_inventory(
             free_space = free_space,
             total_space = total_space,
         })
-    end, callback, "CWNGSyncClient:report_inventory")
-    socketutil:reset_timeout()
+    end, INVENTORY_TIMEOUTS, callback, "CWNGSyncClient:report_inventory")
 end
 
 function CWNGSyncClient:claim_delivery(
@@ -319,19 +314,17 @@ function CWNGSyncClient:claim_delivery(
         username = username,
         password = password,
     })
-    socketutil:set_timeout(INVENTORY_TIMEOUTS[1], INVENTORY_TIMEOUTS[2])
-    dispatch(function()
+    performRequest(self, function()
         return self.client:claim_delivery({
             device = device,
             device_id = device_id,
             free_space = free_space,
             total_space = total_space,
         })
-    end, callback, "CWNGSyncClient:claim_delivery")
-    socketutil:reset_timeout()
+    end, INVENTORY_TIMEOUTS, callback, "CWNGSyncClient:claim_delivery")
 end
 
-local function jsonRequest(self, operation, username, password, callback, label, device, device_id)
+local function jsonRequest(self, operation, username, password, callback, label, device, device_id, inline)
     self.client:reset_middlewares()
     self.client:enable("Format.JSON")
     self.client:enable("GinClient")
@@ -339,11 +332,8 @@ local function jsonRequest(self, operation, username, password, callback, label,
     if device_id then
         self.client:enable("CWNGDeviceHeaders", { device = device, device_id = device_id })
     end
-    socketutil:set_timeout(INVENTORY_TIMEOUTS[1], INVENTORY_TIMEOUTS[2])
-    dispatch(function()
-        return operation()
-    end, callback, label)
-    socketutil:reset_timeout()
+    local timeouts = inline and PROGRESS_TIMEOUTS or INVENTORY_TIMEOUTS
+    performRequest(self, operation, timeouts, callback, label, inline)
 end
 
 function CWNGSyncClient:refuse_delivery(
@@ -416,8 +406,7 @@ function CWNGSyncClient:complete_delivery(
         username = username,
         password = password,
     })
-    socketutil:set_timeout(INVENTORY_TIMEOUTS[1], INVENTORY_TIMEOUTS[2])
-    dispatch(function()
+    performRequest(self, function()
         return self.client:complete_delivery({
             device = device,
             device_id = device_id,
@@ -428,8 +417,7 @@ function CWNGSyncClient:complete_delivery(
             size = size,
             mtime = mtime,
         })
-    end, callback, "CWNGSyncClient:complete_delivery")
-    socketutil:reset_timeout()
+    end, INVENTORY_TIMEOUTS, callback, "CWNGSyncClient:complete_delivery")
 end
 
 local function responseHeader(headers, wanted)
@@ -511,8 +499,7 @@ function CWNGSyncClient:get_library(
     self.client:enable("GinClient")
     self.client:enable("CWNGSyncAuth", { username = username, password = password })
     self.client:enable("CWNGDeviceHeaders", { device = device, device_id = device_id })
-    socketutil:set_timeout(timeouts[1], timeouts[2])
-    dispatch(function()
+    performRequest(self, function()
         return self.client:get_library({
             device = device,
             device_id = device_id,
@@ -520,12 +507,11 @@ function CWNGSyncClient:get_library(
             limit = limit,
             if_revision = if_revision,
         })
-    end, callback, "CWNGSyncClient:get_library")
-    socketutil:reset_timeout()
+    end, timeouts, callback, "CWNGSyncClient:get_library")
 end
 
 function CWNGSyncClient:update_read_status(
-        username, password, device, device_id, book_id, document, status, callback)
+        username, password, device, device_id, book_id, document, status, callback, inline)
     jsonRequest(self, function()
         return self.client:update_read_status({
             device = device,
@@ -534,7 +520,7 @@ function CWNGSyncClient:update_read_status(
             document = document,
             status = status,
         })
-    end, username, password, callback, "CWNGSyncClient:update_read_status", device, device_id)
+    end, username, password, callback, "CWNGSyncClient:update_read_status", device, device_id, inline)
 end
 
 -- Pairing runs before the device has any credentials, so these two calls go
@@ -543,11 +529,7 @@ local function publicJsonRequest(self, operation, callback, label)
     self.client:reset_middlewares()
     self.client:enable("Format.JSON")
     self.client:enable("GinClient")
-    socketutil:set_timeout(AUTH_TIMEOUTS[1], AUTH_TIMEOUTS[2])
-    dispatch(function()
-        return operation()
-    end, callback, label)
-    socketutil:reset_timeout()
+    performRequest(self, operation, AUTH_TIMEOUTS, callback, label)
 end
 
 function CWNGSyncClient:pair_start(device, device_id, callback)
@@ -680,8 +662,7 @@ function CWNGSyncClient:_sleep_screen_request(username, password, device, device
 end
 
 function CWNGSyncClient:report_sleep_screen_device(username, password, device, device_id, report)
-    -- Refresh on every sync, rather than trusting setup-time or another
-    -- server's capability. Older servers never receive an unsupported route.
+    -- Probe before reporting so older servers never receive this route.
     local ok, body, reason = self:authorize(username, password)
     if not ok then return false, nil, reason or "authentication_failed" end
     local available = type(body) == "table" and body.sleep_screen_v1 == true
@@ -717,13 +698,11 @@ function CWNGSyncClient:pull_annotations(username, password, document, device, d
         password = password,
     })
     self.client:enable("CWNGDeviceHeaders", { device = device, device_id = device_id })
-    socketutil:set_timeout(ANNOTATION_TIMEOUTS[1], ANNOTATION_TIMEOUTS[2])
-    dispatch(function()
+    performRequest(self, function()
         return self.client:pull_annotations({
             document = document,
         })
-    end, callback, "CWNGSyncClient:pull_annotations")
-    socketutil:reset_timeout()
+    end, ANNOTATION_TIMEOUTS, callback, "CWNGSyncClient:pull_annotations")
 end
 
 -- Phase 2: push annotations for a document (device -> server).
@@ -757,8 +736,7 @@ function CWNGSyncClient:push_annotations(username, password, document, annotatio
         username = username,
         password = password,
     })
-    socketutil:set_timeout(ANNOTATION_TIMEOUTS[1], ANNOTATION_TIMEOUTS[2])
-    dispatch(function()
+    performRequest(self, function()
         return self.client:push_annotations({
             document = document,
             annotations = annotations,
@@ -767,8 +745,7 @@ function CWNGSyncClient:push_annotations(username, password, document, annotatio
             device = device,
             device_id = device_id,
         })
-    end, callback, "CWNGSyncClient:push_annotations")
-    socketutil:reset_timeout()
+    end, ANNOTATION_TIMEOUTS, callback, "CWNGSyncClient:push_annotations")
 end
 
 local inflight_files = {}
@@ -789,7 +766,7 @@ local function offload(name, method)
         return ok, body, detail, reason, status
     end
 end
-for _, name in ipairs({ "authorize", "download_delivery", "download_file", "_sleep_screen_request" }) do
+for _, name in ipairs({ "download_delivery", "download_file" }) do
     CWNGSyncClient[name] = offload(name, CWNGSyncClient[name])
 end
 

@@ -26,7 +26,7 @@ local time = require("ui/time")
 local util = require("util")
 local ffiUtil = require("ffi/util")
 local T = ffiUtil.template
-local _ = require("gettext")
+local _ = require("cwng_l10n")
 local bit = require("bit")
 local AutoSync = require("cwng_auto_sync")
 local Home = require("cwng_home")
@@ -47,7 +47,7 @@ local CWNGSync = WidgetContainer:extend{
     name = "cwngsync",
     settings_key = "cwngsync",
     title = _("Login to NextGen Server"),
-    version = "4.1.76",  -- Plugin version mirrors CWNG release tag; keep in lockstep with _meta.lua
+    version = "4.1.77",  -- Plugin version mirrors CWNG release tag; keep in lockstep with _meta.lua
 
     push_timestamp = nil,
     pull_timestamp = nil,
@@ -699,7 +699,6 @@ function CWNGSync:setServer(server)
     if normalized == self.settings.server then return end
     if self.restoreSleepScreen and not self:restoreSleepScreen() then return end
     if self:isConfigured() then self:readPending() end -- bind legacy captures before switching
-    self.pending_pull = nil
     self.settings.username, self.settings.password = nil, nil
     ServerCapabilities.remember(self.settings, nil)
     self.settings.server = normalized
@@ -808,13 +807,12 @@ function CWNGSync:doLogin(username, password, menu)
         return
     end
     local CWNGSyncClient = require("CWNGSyncClient")
-    local server = self.settings.server
     local client = CWNGSyncClient:new{
         service_url = self.settings.server .. "/kosync",
         service_spec = self.path .. "/api.json"
     }
+    Device:setIgnoreInput(true)
     local ok, status, body, reason = pcall(client.authorize, client, username, password)
-    if self.settings.server ~= server then return end
     if ok and reason == nil then
         ServerCapabilities.remember(self.settings, body)
         G_reader_settings:saveSetting(self.settings_key, self.settings)
@@ -831,9 +829,11 @@ function CWNGSync:doLogin(username, password, menu)
                 text = _("An unknown error occurred while logging in."),
             })
         end
+        Device:setIgnoreInput(false)
         return
     elseif status then
         if username ~= self.settings.username and self.restoreSleepScreen and not self:restoreSleepScreen() then
+            Device:setIgnoreInput(false)
             return
         end
         self.settings.username = username
@@ -849,6 +849,7 @@ function CWNGSync:doLogin(username, password, menu)
             text = getBodyMessage(body, _("Unknown server error")),
         })
     end
+    Device:setIgnoreInput(false)
 end
 
 function CWNGSync:logout(menu)
@@ -1529,7 +1530,7 @@ function CWNGSync:collectDeliveries(
         self.device_id,
         free_space,
         total_space,
-        function(ok, body, reason)
+        Worker.start(function(ok, body, reason)
             if not ok or type(body) ~= "table" then
                 logger.warn("CWNGSync: delivery claim failed", reason or "unknown error")
                 if interactive then
@@ -1641,9 +1642,7 @@ function CWNGSync:collectDeliveries(
                     self:clearDeliveryReceipt(delivery.id)
                     logger.info("CWNGSync: queued book installed", installed.lpath)
                     if remaining > 1 then
-                        -- Not nextTick: as with deletions, each claim and
-                        -- download blocks, and a chain of tasks due at once
-                        -- holds the screen until the last book (#2329).
+                        -- Yield between installs so input can run.
                         UIManager:scheduleIn(0.5, function()
                             self:collectDeliveries(
                                 interactive, false, remaining - 1, collected + 1,
@@ -1659,7 +1658,7 @@ function CWNGSync:collectDeliveries(
                         releaseCollection()
                     end
                 end)
-        end)
+        end))
 end
 
 function CWNGSync:refreshLibraryViews(changed_files)
@@ -2403,24 +2402,28 @@ end
 
 function CWNGSync:_onSuspend()
     logger.dbg("CWNGSync: onSuspend")
-    self:queueOpenBook(true)
+    self:pauseAutomaticSync()
+    if self.settings.auto_sync then self:sendOpenBookBeforeOffline() end
 end
 
 function CWNGSync:_onNetworkConnected()
     logger.dbg("CWNGSync: onNetworkConnected")
-    UIManager:scheduleIn(0.5, function()
+    if self.online_event_task then UIManager:unschedule(self.online_event_task) end
+    self.online_event_task = function()
+        self.online_event_task = nil
         if self:bundlePending() then
             self:importSetupBundle()
             return
         end
         self:onDeviceOnline()
-    end)
+    end
+    UIManager:scheduleIn(0.5, self.online_event_task)
 end
 
 function CWNGSync:_onNetworkDisconnecting()
     logger.dbg("CWNGSync: onNetworkDisconnecting")
-    -- Last chance while the connection is still up.
-    if self:hasCurrentDocument() then self:queueOpenBook(false) end
+    self:pauseAutomaticSync()
+    if self.settings.auto_sync then self:sendOpenBookBeforeOffline() end
 end
 
 -- A push the reader asked for goes through the same queue as automatic ones,
@@ -2462,8 +2465,8 @@ function CWNGSync:registerEvents()
     local online = configured and (auto or self:libraryEnabled())
     self.onCloseDocument = auto and self._onCloseDocument or nil
     self.onPageUpdate = auto and self._onPageUpdate or nil
-    self.onSuspend = auto and self._onSuspend or nil
-    self.onNetworkDisconnecting = auto and self._onNetworkDisconnecting or nil
+    self.onSuspend = online and self._onSuspend or nil
+    self.onNetworkDisconnecting = online and self._onNetworkDisconnecting or nil
     self.onResume = online and self._onResume or nil
     -- Also finishes a ready-made setup that was waiting for Wi-Fi.
     self.onNetworkConnected = self._onNetworkConnected
@@ -2704,13 +2707,15 @@ function CWNGSync:onCloseWidget()
         UIManager:unschedule(self.online_retry_task)
         self.online_retry_task = nil
     end
+    if self.online_event_task then
+        UIManager:unschedule(self.online_event_task)
+        self.online_event_task = nil
+    end
 end
 
 -- The library folder, setup and automatic sync live in their own files; their
 -- functions become plugin methods. A name defined twice is a load error, not a
 -- silent override.
-CWNGSync.doLogin = Worker.start(CWNGSync.doLogin)
-
 for _, mixin in ipairs({ LibraryRuntime, SetupFlow, AutoSync, SleepScreen }) do
     for key, value in pairs(mixin) do
         if type(value) == "function" and key:sub(1, 1) ~= "_" then

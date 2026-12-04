@@ -1,4 +1,3 @@
-local Worker = require("cwng_network_worker")
 --[[
 Connecting this device to a CWNG server: the screens and calls around
 setup.lua's decisions. Mixed into the CWNGSync plugin class by main.lua.
@@ -19,7 +18,7 @@ local lfs = require("libs/libkoreader-lfs")
 local logger = require("logger")
 local util = require("util")
 local T = require("ffi/util").template
-local _ = require("gettext")
+local _ = require("cwng_l10n")
 
 local SetupFlow = {}
 
@@ -101,7 +100,9 @@ end
 -- "unreachable" (no answer).
 function SetupFlow:connectWith(config, how, on_done)
     local client = newClient(self, config.server)
+    Device:setIgnoreInput(true)
     local called, authorized, body, reason = pcall(client.authorize, client, config.username, config.password)
+    Device:setIgnoreInput(false)
     if not called or not authorized then
         if called and reason == nil and self.settings.server == config.server then
             ServerCapabilities.remember(self.settings, body)
@@ -412,7 +413,5 @@ function SetupFlow:disconnect()
     })
     return true
 end
-
-SetupFlow.connectWith = Worker.start(SetupFlow.connectWith)
 
 return SetupFlow

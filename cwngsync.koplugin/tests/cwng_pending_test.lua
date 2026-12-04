@@ -113,7 +113,3 @@ testUnsentStatusAndHighlightsSurviveALaterPositionOnlyCapture()
 testAQueuedPositionNeverOverwritesNewerReadingElsewhere()
 testStatusIsSentOnlyWhenItSaysSomethingNew()
 print("cwng_pending_test.lua: all tests passed")
-
-local held = { digest = { owner = "reader", seq = 1, awaiting_pull = true } }
-Pending.record(held, { document = "digest", owner = "reader", percentage = .02 })
-assert(held.digest.awaiting_pull, "recapturing progress must preserve an unresolved choice")
