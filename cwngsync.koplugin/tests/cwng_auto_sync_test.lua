@@ -11,6 +11,7 @@ package.loaded["json"] = { decode = function() return {} end }
 package.loaded["ui/network/manager"] = { isConnected = function() return true end }
 package.loaded["ui/uimanager"] = { nextTick = function(_, f) f() end, scheduleIn = function() end }
 package.loaded["logger"] = { info = function() end, warn = function() end, dbg = function() end }
+package.loaded["gettext"] = function(text) return text end
 
 local AutoSync = require("cwng_auto_sync")
 
@@ -238,3 +239,63 @@ do
     prompt.cancel_callback()
     assert(not queue.A and not uploaded)
 end
+
+-- The position conflict names this device, not a Kindle, and asks once: a
+-- second flush while the reader is choosing does not stack another dialog.
+do
+    local entry = {owner="O", document="A", file="/books/A.epub", seq=1, progress="here",
+        percentage=.4, awaiting_pull=true, pull_baseline="start"}
+    local queue = { A=entry }
+    local mock = {}
+    local plugin = setmetatable({
+        settings={username="reader",password="test"}, isConfigured=function() return true end,
+        accountOwner=function() return "O" end, readPending=function() return queue end,
+        writePending=function(_,value) queue=value end, newSyncClient=function() return mock end,
+    }, {__index=AutoSync})
+    function mock:get_progress(_,_,_,_,_,cb) cb(true,{progress="another",percentage=.8}) end
+    local uploaded
+    function mock:update_progress(_,_,_,pos,_,_,_,cb) uploaded=pos; cb(true) end
+    local dialogs = {}
+    package.loaded["ui/uimanager"].show=function(_,dialog) dialogs[#dialogs+1]=dialog end
+    local outcomes = {}
+    local function flush() plugin:flushPending(function(ok,why) outcomes[#outcomes+1]={ok,why} end,true) end
+    flush()
+    assert(#dialogs==1, "one dialog")
+    local text = dialogs[1].text .. dialogs[1].ok_text
+    assert(not text:find("Kindle"), "no Kindle in: " .. text)
+    assert(dialogs[1].text=="Reading position for A.epub: this device 40.0%, server 80.0%.", dialogs[1].text)
+    flush()
+    assert(#dialogs==1, "a flush during the choice asks nothing more")
+    assert(outcomes[2][1]==false and outcomes[2][2]=="position awaiting choice")
+    dialogs[1].ok_callback()
+    assert(uploaded=="here" and not queue.A, "the chosen position is sent")
+end
+
+-- An error in a delivery's callback ends the flush, so the next one runs.
+do
+    local queue = { A={owner="O", document="A", file="/books/A.epub", seq=1, status="finished"} }
+    local mock = {}
+    local plugin = setmetatable({
+        settings={username="reader",password="test"}, device_id="device",
+        isConfigured=function() return true end,
+        accountOwner=function() return "O" end, readPending=function() return queue end,
+        writePending=function(_,value) queue=value end, newSyncClient=function() return mock end,
+        bookIdFor=function() return 7 end,
+        saveBookSetting=function() error("sidecar unwritable") end,
+    }, {__index=AutoSync})
+    -- The answer arrives later, from the worker, outside flushPending's call.
+    local reply
+    function mock:update_read_status(_,_,_,_,_,_,_,cb) reply=cb end
+    local outcome
+    plugin:flushPending(function(ok,why) outcome={ok,why} end)
+    assert(outcome==nil and reply)
+    pcall(reply, true)
+    assert(outcome and outcome[1]==false and tostring(outcome[2]):find("sidecar unwritable"),
+        "the failed step ends the flush with its reason")
+    plugin.saveBookSetting = function() end
+    outcome = nil
+    plugin:flushPending(function(ok) outcome={ok} end)
+    reply(true)
+    assert(outcome and outcome[1]==true and not queue.A, "the next flush is not locked out and delivers")
+end
+print("position dialog and flush recovery tests passed")

@@ -311,7 +311,9 @@ function CWNGSync:onReaderReady()
     if self.settings.auto_sync and self:isConfigured() and NetworkMgr:isConnected() then
         UIManager:nextTick(function()
             self:flushPending(function(ok, reason)
-                if ok or reason == "position awaiting comparison" then self:getProgress(false, false) end
+                if ok or reason == "position awaiting comparison" or reason == "position awaiting choice" then
+                    self:getProgress(false, false)
+                end
                 if self.settings.sync_annotations then self:syncAnnotations(false) end
                 -- Check for books sent from the website while reading.
                 self:syncDeviceCapabilities(false, false)
@@ -2204,13 +2206,18 @@ function CWNGSync:getProgress(ensure_networking, interactive)
                     return Json.decode(body)
                 end)
                 body = decoded_body
-                if interactive and not decoded_ok then
-                    showSyncError()
+                if not decoded_ok then
+                    -- Like no answer: what this device read meanwhile waits
+                    -- for a comparison on the next try (request.failed).
+                    request.failed = true
+                    logger.warn("CWNGSync: [Pull] the server's answer was not JSON")
+                    if interactive then showSyncError() end
                     return
                 end
             end
 
             if type(body) ~= "table" then
+                request.failed = true
                 logger.dbg("CWNGSync: [Pull] end for", current_file, "with invalid body")
                 if interactive then
                     showSyncError()
@@ -2233,6 +2240,10 @@ function CWNGSync:getProgress(ensure_networking, interactive)
             end
 
             if remote.kind == "none" then
+                -- Nothing this device can go to, so nothing to choose between:
+                -- what it read meanwhile is sent (an older position still
+                -- never overwrites a newer one, see Pending.shouldSendProgress).
+                release(false)
                 logger.dbg("CWNGSync: [Pull] end for", current_file, "with unusable progress field")
                 if interactive then
                     showSyncError()

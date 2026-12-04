@@ -54,7 +54,16 @@ local DELIVERY_CHECK_INTERVAL = 5 * 60
 
 -- One delivery run at a time, whichever plugin instance (library or reader)
 -- started it.
-local shared = { plugin = nil }
+-- choosing: documents whose position conflict is on screen, waiting for the
+-- reader.
+local shared = { plugin = nil, choosing = {} }
+
+-- KOReader's template(): %1, %2… in a translated string. A local copy keeps
+-- this file free of ffi/util for the offline tests.
+local function fill(text, ...)
+    local values = { ... }
+    return (text:gsub("%%(%d)", function(i) return tostring(values[tonumber(i)]) end))
+end
 
 local function readerInstance()
     local ReaderUI = package.loaded["apps/reader/readerui"]
@@ -278,11 +287,27 @@ function AutoSync:deliverPending(client, entry, done, isCurrent, inline)
     local s = {username = self.settings.username, password = self.settings.password}
     local steps = {}
     local settled = {}
-    local function finish(ok, reason) done(ok, reason, settled) end
+    local finished = false
+    local function finish(ok, reason)
+        if finished then return end
+        finished = true
+        done(ok, reason, settled)
+    end
+    -- Answers arrive later, outside any pcall of the caller's: an error in one
+    -- must still end this delivery, or the flush waiting on it never ends.
+    local function guard(fn)
+        return function(...)
+            local ok, err = pcall(fn, ...)
+            if not ok then
+                logger.warn("CWNGSync: queued sync step failed", err)
+                finish(false, tostring(err))
+            end
+        end
+    end
 
     if entry.percentage ~= nil and entry.progress ~= nil then
         steps[#steps + 1] = function(continue)
-            client:get_progress(s.username, s.password, entry.document, Device.model, self.device_id, function(ok, body, reason)
+            client:get_progress(s.username, s.password, entry.document, Device.model, self.device_id, guard(function(ok, body, reason)
                 if isCurrent and not isCurrent() then return end
                 if not ok and reason ~= "HTTP 404" then return finish(false, reason) end
                 local remote = ok and decodeBody(body) or nil
@@ -292,15 +317,15 @@ function AutoSync:deliverPending(client, entry, done, isCurrent, inline)
                     return continue()
                 end
                 client:update_progress(s.username, s.password, entry.document, entry.progress,
-                    entry.percentage, Device.model, self.device_id, function(sent, _body, send_reason)
+                    entry.percentage, Device.model, self.device_id, guard(function(sent, _body, send_reason)
                         if isCurrent and not isCurrent() then return end
                         if sent or isFinalRefusal(send_reason) then
                             settled.progress = true
                             return continue()
                         end
                         finish(false, send_reason)
-                    end, entry.captured_at, inline)
-            end, inline)
+                    end), entry.captured_at, inline)
+            end), inline)
         end
     end
 
@@ -310,7 +335,7 @@ function AutoSync:deliverPending(client, entry, done, isCurrent, inline)
             local document = entry.document
             if type(document) == "string" and document:match("^book:") then document = nil end
             client:update_read_status(s.username, s.password, Device.model, self.device_id,
-                book_id, document, entry.status, function(sent, _body, reason)
+                book_id, document, entry.status, guard(function(sent, _body, reason)
                     if isCurrent and not isCurrent() then return end
                     if sent then
                         self:saveBookSetting(entry.file, PUSHED_STATUS_KEY, entry.status)
@@ -320,7 +345,7 @@ function AutoSync:deliverPending(client, entry, done, isCurrent, inline)
                         return continue()
                     end
                     finish(false, reason)
-                end, inline)
+                end), inline)
         end
     end
 
@@ -334,7 +359,7 @@ function AutoSync:deliverPending(client, entry, done, isCurrent, inline)
             end
             client:push_annotations(s.username, s.password, entry.document, list, deletions,
                 Device.model, self.device_id,
-                function(sent, _body, reason)
+                guard(function(sent, _body, reason)
                     if isCurrent and not isCurrent() then return end
                     if sent then
                         self:saveBookSetting(entry.file, ANNOTATION_WATERMARK_KEY,
@@ -343,7 +368,7 @@ function AutoSync:deliverPending(client, entry, done, isCurrent, inline)
                     end
                     if isFinalRefusal(reason) then return continue() end
                     finish(false, reason)
-                end)
+                end))
         end
     end
 
@@ -380,39 +405,65 @@ end
 -- difference needs a reader decision; network errors leave the capture durable.
 function AutoSync:compareHeld(client, entry, done)
     local owner = self:accountOwner()
+    local answered = false
+    local function answer(...)
+        answered = true
+        return done(...)
+    end
+    local function compare(ok, body, reason)
+        if self:accountOwner() ~= owner then return answer(nil, "account changed") end
+        if not ok then
+            if reason == "HTTP 404" then return answer(true) end
+            return answer(nil, reason or "position comparison failed")
+        end
+        local remote = decodeBody(body)
+        if type(remote) ~= "table" then return answer(nil, "invalid position response") end
+        if entry.percentage == nil then return answer(true) end
+        if remote.percentage == nil then
+            if next(remote) == nil or remote.book_known == false then return answer(true) end
+            -- Some clients receive metadata even when there is no position.
+            if remote.position_kinds_available then return answer(nil, "server position unavailable") end
+            if not remote.progress then return answer(true) end
+            return answer(nil, "invalid position response")
+        end
+        if remote.progress ~= nil and (remote.progress == entry.pull_baseline or remote.progress == entry.progress) then
+            return answer(true)
+        end
+        local percentage = tonumber(remote.percentage)
+        if not percentage then return answer(nil, "invalid position response") end
+        local ConfirmBox = require("ui/widget/confirmbox")
+        local _ = require("cwng_l10n")
+        local name = (entry.file or entry.document):match("[^/]+$")
+        local document = entry.document
+        local function percent(value) return string.format("%.1f", value * 100) end
+        -- Until the reader answers, later flushes leave this book alone rather
+        -- than asking the same question again.
+        shared.choosing[document] = true
+        answer(nil, "position awaiting choice")
+        UIManager:show(ConfirmBox:new{
+            dismissable = false,
+            text = fill(_("Reading position for %1: this device %2%, server %3%."), name,
+                percent(entry.percentage), percent(percentage)),
+            ok_text = _("Use this device's position"), cancel_text = _("Keep server position"),
+            ok_callback = function()
+                shared.choosing[document] = nil
+                done(true, nil, os.time())
+            end,
+            cancel_callback = function()
+                shared.choosing[document] = nil
+                done(false)
+            end,
+        })
+    end
     client:get_progress(self.settings.username, self.settings.password, entry.document,
-        Device.model, self.device_id, function(ok, body, reason)
-            if self:accountOwner() ~= owner then return done(nil, "account changed") end
-            if not ok then
-                if reason == "HTTP 404" then return done(true) end
-                return done(nil, reason or "position comparison failed")
+        Device.model, self.device_id, function(...)
+            local ran, err = pcall(compare, ...)
+            if not ran then
+                -- Never leave the book marked as being chosen without a dialog.
+                logger.warn("CWNGSync: position comparison failed", err)
+                shared.choosing[entry.document] = nil
+                if not answered then done(nil, tostring(err)) end
             end
-            local remote = decodeBody(body)
-            if type(remote) ~= "table" then return done(nil, "invalid position response") end
-            if entry.percentage == nil then return done(true) end
-            if remote.percentage == nil then
-                if next(remote) == nil or remote.book_known == false then return done(true) end
-                -- Some clients receive metadata even when there is no position.
-                if remote.position_kinds_available then return done(nil, "server position unavailable") end
-                if not remote.progress then return done(true) end
-                return done(nil, "invalid position response")
-            end
-            if remote.progress ~= nil and (remote.progress == entry.pull_baseline or remote.progress == entry.progress) then
-                return done(true)
-            end
-            local percentage = tonumber(remote.percentage)
-            if not percentage then return done(nil, "invalid position response") end
-            local ConfirmBox = require("ui/widget/confirmbox")
-            local name = (entry.file or entry.document):match("[^/]+$")
-            done(nil, "position awaiting choice")
-            UIManager:show(ConfirmBox:new{
-                dismissable = false,
-                text = string.format("Reading position for %s: Kindle %.1f%%, server %.1f%%.", name,
-                    entry.percentage * 100, percentage * 100),
-                ok_text = "Use Kindle position", cancel_text = "Keep server position",
-                ok_callback = function() done(true, nil, os.time()) end,
-                cancel_callback = function() done(false) end,
-            })
         end)
 end
 
@@ -446,16 +497,31 @@ function AutoSync:flushPending(on_done, retry_held)
     local function isCurrent()
         return shared.flushing == waiters and self:accountOwner() == owner
     end
+    -- An error in a callback must end the flush; otherwise shared.flushing
+    -- stays set and every later flush only queues behind it.
+    local function protect(fn)
+        return function(...)
+            local ok, err = pcall(fn, ...)
+            if not ok then
+                logger.warn("CWNGSync: queued sync failed", err)
+                finish(false, tostring(err))
+            end
+        end
+    end
     local client
     local function nextEntry()
         if shared.flushing ~= waiters then return end
         if self:accountOwner() ~= owner then return finish(false, "account changed") end
         local queue = self:readPending()
         if Pending.dropOtherAccounts(queue, owner) > 0 then self:writePending(queue) end
-        local held
+        local held, choosing
         for document, entry in pairs(queue) do
             if entry.awaiting_pull then
-                held = entry
+                if shared.choosing[document] then
+                    choosing = true
+                else
+                    held = entry
+                end
             else
                 if not NetworkMgr:isConnected() then return finish(false, "offline") end
                 if not client then
@@ -464,7 +530,7 @@ function AutoSync:flushPending(on_done, retry_held)
                     client = value
                 end
                 local seq = entry.seq
-                local called, err = pcall(self.deliverPending, self, client, entry, function(ok, reason)
+                local called, err = pcall(self.deliverPending, self, client, entry, protect(function(ok, reason)
                     if not isCurrent() then return finish(false, "account changed") end
                     if not ok then return finish(false, reason) end
                     local current = self:readPending()
@@ -472,7 +538,7 @@ function AutoSync:flushPending(on_done, retry_held)
                         self:writePending(current)
                     end
                     UIManager:nextTick(nextEntry)
-                end, isCurrent)
+                end), isCurrent)
                 if not called then finish(false, tostring(err)) end
                 return
             end
@@ -481,7 +547,8 @@ function AutoSync:flushPending(on_done, retry_held)
             if not waiters.retry_held then return finish(false, "position awaiting comparison") end
             if not NetworkMgr:isConnected() then return finish(false, "offline") end
             local waiting_for_choice = false
-            local function compared(use_local, reason, chosen_at)
+            local compared
+            compared = protect(function(use_local, reason, chosen_at)
                 -- Release the network queue while a reader considers a conflict.
                 if not waiting_for_choice and not isCurrent() then return end
                 if reason == "position awaiting choice" then waiting_for_choice = true end
@@ -514,7 +581,7 @@ function AutoSync:flushPending(on_done, retry_held)
                 else
                     UIManager:nextTick(nextEntry)
                 end
-            end
+            end)
             local started, err = pcall(function()
                 client = client or self:newSyncClient()
                 self:compareHeld(client, held, compared)
@@ -522,6 +589,7 @@ function AutoSync:flushPending(on_done, retry_held)
             if not started and not waiting_for_choice then finish(false, tostring(err)) end
             return
         end
+        if choosing then return finish(false, "position awaiting choice") end
         finish(true)
     end
     waiters.next_entry = nextEntry
