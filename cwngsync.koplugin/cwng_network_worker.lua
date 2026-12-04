@@ -34,13 +34,15 @@ function Worker.start(fn)
 end
 
 local function release()
-    running = running - 1
+    -- A woken waiter inherits this slot until its scheduled callback runs.
     local nextco = table.remove(waiting, 1)
     if nextco then
         UI:scheduleIn(0, function()
             local ok, err = coroutine.resume(nextco)
             if not ok then logger.warn("CWNG background continuation:", err) end
         end)
+    else
+        running = running - 1
     end
 end
 
@@ -52,8 +54,9 @@ function Worker.await(task, deadline)
     if running >= MAX_RUNNING then
         waiting[#waiting + 1] = co
         coroutine.yield()
+    else
+        running = running + 1
     end
-    running = running + 1
     -- An anonymous file can hold a manifest larger than a pipe buffer.
     local reply = io.tmpfile()
     if not reply then

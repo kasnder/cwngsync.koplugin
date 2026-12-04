@@ -55,6 +55,17 @@ assert(most == 2, "at most two children ran at once, saw " .. most)
 assert(holds == 0 and live == 0)
 print("PASS: five requests ran two at a time and all completed.")
 
+-- A completed request chains a second one before its queued waiter wakes.
+local completed = 0
+local function fetch(delay)
+    Worker.await(function() ffi.C.usleep(delay); return true end)
+end
+Worker.start(function() fetch(10000); fetch(120000); completed = completed + 1 end)()
+Worker.start(function() fetch(240000); completed = completed + 1 end)()
+Worker.start(function() fetch(120000); completed = completed + 1 end)()
+run_until(function() return completed == 3 end)
+assert(most == 2 and holds == 0 and live == 0, "a queued waiter must retain its slot")
+
 -- A child past its deadline is killed and the caller gets a timeout.
 local outcome
 Worker.start(function()
