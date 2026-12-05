@@ -41,7 +41,10 @@ local function setup(body)
     writeFile(root .. "/setupkoenv.lua", body)
 end
 local has_lfs = pcall(require, "lfs")
+-- KOReader's ffi/loadlib prints while it loads; that must not reach the reply.
 setup(string.format([[
+print("has monolibtic? yes")
+io.write("lib_search_path: libs/?\n")
 local seen = %q
 if pcall(require, "lfs") then package.loaded["libs/libkoreader-lfs"] = require("lfs") end
 package.loaded["ffi/sha2"] = { md5 = dofile(%q) }
@@ -204,17 +207,18 @@ end
 
 -- A process that cannot set itself up: the download moves to a fork, and so
 -- does every later one.
-setup('error("not KOReader")')
+-- It also leaves junk where the reply goes, which must not count as one.
+setup('local junk = io.open("/proc/self/fd/3", "wb"); junk:write("junk"); junk:close(); error("not KOReader")')
 result = run(function()
     return client:download_file("reader", "secret", "Kindle", "id", "/syncs/library/books/8", target, { 2, 5 })
 end)
 assert(result[1] == true and readFile(target) == "forked", "the fork fetched it: " .. tostring(result[4]))
-assert(forked_tasks == 1 and #warnings == 1, "after one warning")
+assert(forked_tasks == 1 and #warnings == 2, "after a warning about the junk and one about the fallback")
 assert(Worker.freshRoot() == nil, "fresh processes are no longer tried")
 result = run(function()
     return client:download_file("reader", "secret", "Kindle", "id", "/syncs/library/books/9", target, { 2, 5 })
 end)
-assert(result[1] == true and forked_tasks == 2 and #warnings == 1, "the next download forks straight away")
+assert(result[1] == true and forked_tasks == 2 and #warnings == 2, "the next download forks straight away")
 assert(holds == 0, "standby is allowed again")
 print("PASS: a fresh process that cannot start hands its download to a fork")
 

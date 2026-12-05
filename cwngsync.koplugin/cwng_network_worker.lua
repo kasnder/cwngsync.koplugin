@@ -140,7 +140,10 @@ end
 local CHILD_SCRIPT = (debug.getinfo(1, "S").source:match("^@(.*/)") or "./") .. "cwng_child.lua"
 
 -- Replace the forked child with ./luajit running cwng_child.lua. Its stdin is
--- the pipe the parent writes the job to; its stdout is the reply file.
+-- the pipe the parent writes the job to; descriptor 3 is the reply file.
+-- Not stdout: KOReader's own modules print to it while they load (ffi/loadlib
+-- reports "has monolibtic? yes"), and that text would spoil the reply. Its
+-- stdout stays KOReader's, so what it prints lands in crash.log.
 local function execFresh(root, reply, output_fd, input_fd, cwd)
     local ffi = require("ffi")
     local C = ffi.C
@@ -153,7 +156,7 @@ local function execFresh(root, reply, output_fd, input_fd, cwd)
     if script:sub(1, 1) ~= "/" then script = (cwd or root) .. "/" .. script end
     -- The reply goes to the file; this pipe back to the parent is unused.
     C.close(output_fd)
-    if C.dup2(input_fd, 0) < 0 or C.dup2(C.fileno(reply), 1) < 0 then C._exit(127) end
+    if C.dup2(input_fd, 0) < 0 or C.dup2(C.fileno(reply), 3) < 0 then C._exit(127) end
     C.close(input_fd)
     C.execl(luajit, luajit, script, nil)
     -- exec failed: no reply tells the parent to fall back to a fork.
@@ -202,8 +205,8 @@ local function spawn(task, fresh)
 end
 
 -- Wait in the coroutine for the child to end. Returns ok and the decoded
--- result, or false and a reason; `silent` is true when the child wrote no
--- reply at all.
+-- result, or false and a reason; `unanswered` is true when the child wrote no
+-- reply it could read.
 local function collect(co, pid, reply, deadline)
     local started = os.time()
     local killed = false
@@ -217,18 +220,24 @@ local function collect(co, pid, reply, deadline)
             UI:scheduleIn(POLL_INTERVAL, poll)
             return
         end
+        local data
         local ok, result = pcall(function()
             assert(reply:seek("set", 0))
-            local data = reply:read("*a")
+            data = reply:read("*a")
             if not data or data == "" then return nil end
             return buffer.decode(data)
         end)
         reply:close()
+        if not ok then
+            -- The start of it says what wrote it instead.
+            local start = tostring(data or ""):sub(1, 60):gsub("[^%w%p ]", "?")
+            logger.warn("CWNG network worker reply unreadable:", start)
+        end
         local resumed, err
         if killed then
             resumed, err = coroutine.resume(co, false, "timeout: the request took too long")
         elseif not ok or result == nil then
-            resumed, err = coroutine.resume(co, false, "CWNG network worker returned no reply", ok)
+            resumed, err = coroutine.resume(co, false, "CWNG network worker returned no reply", true)
         else
             resumed, err = coroutine.resume(co, true, result)
         end
@@ -262,9 +271,10 @@ function Worker.await(task, deadline, urgent, fresh)
     end
     local pid, reply, failure, was_fresh = spawn(task, fresh)
     if not pid then stop(failure) end
-    local ok, result, silent = collect(co, pid, reply, deadline)
-    if not ok and was_fresh and silent then
-        -- The fresh process could not set itself up (or exec failed): use
+    local ok, result, unanswered = collect(co, pid, reply, deadline)
+    if not ok and was_fresh and unanswered then
+        -- The fresh process could not set itself up, exec failed, or what it
+        -- wrote cannot be read: use
         -- forks from now on, and run this request in one.
         logger.warn("CWNG fresh worker process failed to start; using a fork")
         fresh_root = false

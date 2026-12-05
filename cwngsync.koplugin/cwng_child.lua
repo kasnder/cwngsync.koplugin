@@ -4,12 +4,14 @@
 -- KOReader's directory, so setupkoenv finds the same native modules (LuaSocket,
 -- LuaSec and its CA bundle, lfs) that KOReader uses. stdin carries the request,
 -- { job = name, spec = ... }, credentials included, so they never appear on a
--- command line. stdout is the worker's reply file: this writes one encoded
--- result to it, in the shape a forked worker writes.
+-- command line. Descriptor 3 is the worker's reply file: this writes one
+-- encoded result to it, in the shape a forked worker writes. stdout is not
+-- used: KOReader's modules print to it while they load.
 --
 -- A process that cannot set itself up exits without a reply. The worker then
 -- stops starting fresh processes and repeats the job in a fork.
 local buffer = require("string.buffer")
+local REPLY_FD = 3
 local function pack(...) return { n = select("#", ...), ... } end
 
 local jobs = {}
@@ -96,6 +98,19 @@ local encoded, reply = pcall(buffer.encode, result)
 if not encoded then
     reply = buffer.encode(pack(false, "CWNG network worker failed: " .. tostring(reply)))
 end
-io.stdout:write(reply)
-io.stdout:flush()
+-- Lua has no file object for descriptor 3; write to it directly.
+local ffi = require("ffi")
+if not pcall(require, "ffi/posix_h") then
+    pcall(ffi.cdef, "long write(int, const void *, unsigned long);")
+end
+local bytes = ffi.cast("const char *", reply)
+local written = 0
+while written < #reply do
+    local n = tonumber(ffi.C.write(REPLY_FD, bytes + written, #reply - written))
+    if not n or n <= 0 then
+        io.stderr:write("CWNG fresh worker process could not write its reply\n")
+        os.exit(1)
+    end
+    written = written + n
+end
 os.exit(0)
