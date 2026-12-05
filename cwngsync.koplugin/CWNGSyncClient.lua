@@ -460,7 +460,6 @@ CWNGSyncClient.DOWNLOAD_IN_PROGRESS = "download already in progress"
 
 -- A whole book over slow Wi-Fi; the socket's own limits normally end it first.
 local DOWNLOAD_DEADLINE = 15 * 60
-local FRESH_SCRIPT = (debug.getinfo(1, "S").source:match("^@(.*/)") or "./") .. "cwng_fetch_child.lua"
 local inflight_files = {}
 
 -- Fetch url_path into local_path in a network worker: a fresh LuaJIT process
@@ -491,12 +490,9 @@ local function download(self, username, password, device, device_id, url_path, l
         socketutil:reset_timeout()
         return fetched, code, response_headers, status
     end
-    local fresh = Worker.freshRoot and Worker.freshRoot() and {
-        script = FRESH_SCRIPT,
-        input = require("string.buffer").encode(spec),
-    }
     inflight_files[local_path] = true
-    local ran, fetched, code, response_headers, status = pcall(Worker.await, inFork, DOWNLOAD_DEADLINE, false, fresh)
+    local ran, fetched, code, response_headers, status = pcall(Worker.await, inFork, DOWNLOAD_DEADLINE, false,
+        { job = "fetch", spec = spec })
     inflight_files[local_path] = nil
     if not ran then
         logger.warn("CWNGSyncClient: background download failed:", fetched)

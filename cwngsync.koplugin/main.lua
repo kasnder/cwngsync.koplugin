@@ -1148,17 +1148,7 @@ function CWNGSync:getLibraryBooksForSync()
     return paths, true, root_path
 end
 
-local function inventoryRelativePath(path, root_path)
-    if root_path and path:sub(1, #root_path) == root_path
-            and (root_path:sub(-1) == "/"
-                or path:sub(#root_path + 1, #root_path + 1) == "/") then
-        local relative = path:sub(#root_path + 1):gsub("^/+", "")
-        if relative ~= "" then
-            return relative
-        end
-    end
-    return path:match("([^/]+)$")
-end
+local inventoryRelativePath = require("cwng_inventory_scan").relativePath
 
 function CWNGSync:getInventoryBooks()
     -- Inventory describes the device, so it must never inherit bulk pull's
@@ -1216,6 +1206,71 @@ function CWNGSync:buildInventory(paths, root_path, garbage_budget)
         end
     end
     return inventory
+end
+
+-- The inventory scan as a job for a fresh process (cwng_child.lua), or nil to
+-- run it in a fork. The spec carries what the scan needs from KOReader:
+-- the file types it opens and where it keeps book settings.
+function CWNGSync:inventoryScanJob()
+    if not Worker.freshRoot() then return nil end
+    local ok, spec = pcall(function()
+        local root_path = self:getDeliveryRootPath()
+        if not root_path then return nil end
+        local DocumentRegistry = require("document/documentregistry")
+        local DocSettings = require("docsettings")
+        local DataStorage = require("datastorage")
+        local suffixes = {}
+        for suffix in pairs(DocumentRegistry.filetype_provider or {}) do suffixes[suffix] = true end
+        -- A file type the reader chose a document reader for, as
+        -- DocumentRegistry:hasProvider counts it (auxiliary ones excluded).
+        for suffix, key in pairs(G_reader_settings:readSetting("provider", {})) do
+            local provider = DocumentRegistry.known_providers and DocumentRegistry.known_providers[key]
+            if provider and not provider.order then suffixes[suffix] = true end
+        end
+        local function isDir(path) return lfs.attributes(path, "mode") == "directory" end
+        local hash = G_reader_settings:readSetting("document_metadata_folder", "doc") == "hash"
+            or DocSettings.isHashLocationEnabled()
+        local history = DataStorage:getHistoryDir()
+        return {
+            root = root_path,
+            matching = self.settings and self.settings.document_matching == "filename" and "filename" or "binary",
+            suffixes = suffixes,
+            sidecar = {
+                dir = DocSettings.getSidecarStorage("dir"),
+                hash_dir = hash and DocSettings.getSidecarStorage("hash") or nil,
+                history_dir = isDir(history) and history or nil,
+            },
+            placeholders = self:libraryEnabled() and self:libraryPlaceholderSpec() or nil,
+        }
+    end)
+    if not ok then
+        logger.warn("CWNGSync: inventory scan stays in a fork:", spec)
+        return nil
+    end
+    return spec and { job = "scan", spec = spec } or nil
+end
+
+-- The inventory items from a scan. A fresh process leaves two kinds of file
+-- to KOReader's own code here: an unknown type with book settings beside it,
+-- and a book whose checksum it could not read from the file.
+function CWNGSync:completeInventory(scan)
+    if type(scan) ~= "table" or type(scan.items) ~= "table" then error("no scan result") end
+    local items = scan.items
+    local more = {}
+    local DocumentRegistry
+    for _, path in ipairs(scan.candidates or {}) do
+        DocumentRegistry = DocumentRegistry or require("document/documentregistry")
+        local ok, has_provider = pcall(DocumentRegistry.hasProvider, DocumentRegistry, path)
+        if ok and has_provider then more[#more + 1] = path end
+    end
+    for _, path in ipairs(scan.unresolved or {}) do more[#more + 1] = path end
+    for _, path in ipairs(scan.skipped or {}) do
+        logger.warn("CWNGSync: skipping unreadable inventory entry", path)
+    end
+    if #more > 0 then
+        for _, item in ipairs(self:buildInventory(more, scan.root)) do items[#items + 1] = item end
+    end
+    return items
 end
 
 -- The scan runs in a worker: hashing a large library on an SD card takes
@@ -1284,17 +1339,25 @@ function CWNGSync:reportInventory(interactive, ensure_networking, on_complete)
 
     local ran, err = pcall(function()
         local owner, password = self:accountOwner(), self.settings.password
-        local scanned, inventory, free_space, total_space = pcall(Worker.await, function()
+        -- A fork runs the scan as it always did; a fresh process gets what it
+        -- needs to know from KOReader in the spec (cwng_inventory_scan.lua).
+        local scanned, scan = pcall(Worker.await, function()
             local paths, root_path = self:getInventoryBooks()
             if not root_path then error("library folder unavailable") end
-            local items = self:buildInventory(paths, root_path, collectgarbage("count") + 4096)
-            return items, self:getStorageSpace(root_path)
-        end, INVENTORY_DEADLINE)
+            return { root = root_path, items = self:buildInventory(paths, root_path, collectgarbage("count") + 4096) }
+        end, INVENTORY_DEADLINE, false, self:inventoryScanJob())
+        local inventory, free_space, total_space
+        if scanned then
+            scanned, inventory = pcall(self.completeInventory, self, scan)
+        else
+            inventory = scan
+        end
         if not scanned then
             logger.warn("CWNGSync: library scan failed", inventory)
             local reason = _("Library scan failed")
             return finish(false, nil, reason, reason)
         end
+        free_space, total_space = self:getStorageSpace(scan.root)
         if self:accountOwner() ~= owner or self.settings.password ~= password
                 or not NetworkMgr:isConnected() then
             local reason = _("Connection changed during inventory")

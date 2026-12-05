@@ -1,6 +1,7 @@
 -- Run the real inventory entry point with a worker paused until the next UI tick.
--- Enumeration, hashing and disk queries belong to the child; only the parent
--- may start an upload, and only for the account that requested the scan.
+-- Enumeration and hashing belong to the child; only the parent may start an
+-- upload, and only for the account that requested the scan. Free space is one
+-- statfs call, made by the parent for the folder the child scanned.
 local f = assert(io.open("../main.lua"))
 local source = f:read("*a")
 f:close()
@@ -27,7 +28,9 @@ local fake = {
     path = ".", device_id = "reader",
     getInventoryBooks = function() assert(in_child); return {"file"}, "/books" end,
     buildInventory = function(_, paths) assert(in_child and paths[1]=="file"); return {{checksum="digest"}} end,
-    getStorageSpace = function() assert(in_child); return 10, 20 end,
+    getStorageSpace = function(_, root) assert(not in_child and root == "/books"); return 10, 20 end,
+    inventoryScanJob = function() assert(not in_child); return nil end,
+    completeInventory = function(_, scan) assert(not in_child); return scan.items end,
 }
 local client = {report_inventory = function(_, _, _, _, _, items, free, total, cb)
     assert(not in_child and items[1].checksum == "digest" and free == 10 and total == 20)
@@ -48,9 +51,9 @@ local function begin()
 end
 local function finish()
     in_child=true
-    local items,free,total=job()
+    local scan=job()
     in_child=false
-    resume(items,free,total)
+    resume(scan)
 end
 begin()
 assert(sent==0)

@@ -1,6 +1,7 @@
--- Downloads in a fresh LuaJIT process: the request reaches it on stdin (the
--- password never on its command line), its answer comes back as a forked
--- worker's would, and a process that cannot start hands the download to a fork.
+-- Jobs in a fresh LuaJIT process: a download's request reaches it on stdin
+-- (the password never on its command line), a library scan's result comes
+-- back as a forked worker's would, and a process that cannot start hands its
+-- job to a fork.
 local ffi = require("ffi")
 ffi.cdef[[
 int fork(void); void _exit(int); int waitpid(int, int *, int); int usleep(unsigned int);
@@ -39,8 +40,11 @@ end
 local function setup(body)
     writeFile(root .. "/setupkoenv.lua", body)
 end
+local has_lfs = pcall(require, "lfs")
 setup(string.format([[
 local seen = %q
+if pcall(require, "lfs") then package.loaded["libs/libkoreader-lfs"] = require("lfs") end
+package.loaded["ffi/sha2"] = { md5 = dofile(%q) }
 package.loaded["socket.http"] = { request = function(req)
     local cmd = io.open("/proc/self/cmdline", "rb")
     local line = cmd and cmd:read("*a") or ""
@@ -57,7 +61,7 @@ package.loaded["socket"] = { tcp = function() end }
 package.loaded["ltn12"] = { sink = { file = function(f)
     return function(chunk) if chunk then f:write(chunk) else f:close() end return 1 end
 end } }
-]], seen_path))
+]], seen_path, here .. "/fixtures/fake_md5.lua"))
 
 local queue, holds = {}, 0
 package.loaded["ui/uimanager"] = {
@@ -170,6 +174,34 @@ assert(result[1] == true and readFile(target) == "ebook", "a library file downlo
 assert(readFile(seen_path):find("^https://books/syncs/library/books/7\n"), "to the url it was given")
 print("PASS: a library file downloads in a fresh process")
 
+-- A library scan: the same result as the scan run here, in-process.
+if has_lfs then
+    local library = root .. "/library"
+    os.execute("mkdir -p '" .. library .. "/Author'")
+    writeFile(library .. "/Author/Book.epub", string.rep("b", 3000))
+    writeFile(library .. "/Author/Other.pdf", "pdf")
+    writeFile(library .. "/notes.txt", "not a book")
+    local spec = { root = library, matching = "binary", suffixes = { epub = true, pdf = true }, sidecar = {} }
+    result = run(function()
+        return Worker.await(function() error("the scan ran in a fork") end, 60, false, { job = "scan", spec = spec })
+    end)
+    local scan = result[1]
+    local expected = require("cwng_inventory_scan").run(spec,
+        { lfs = require("lfs"), md5 = dofile(here .. "/fixtures/fake_md5.lua") })
+    table.sort(scan.items, function(a, b) return a.lpath < b.lpath end)
+    table.sort(expected.items, function(a, b) return a.lpath < b.lpath end)
+    assert(#scan.items == 2 and #expected.items == 2, "two books")
+    for i, item in ipairs(expected.items) do
+        local got = scan.items[i]
+        assert(got.lpath == item.lpath and got.checksum == item.checksum and got.size == item.size
+            and got.mtime == item.mtime, "the fresh process found " .. item.lpath .. " as the scan here does")
+    end
+    assert(scan.root == library and forked_tasks == 0 and #warnings == 0, "without a fork")
+    print("PASS: a library scan runs in a fresh process")
+else
+    print("SKIP: the fresh scan needs LuaFileSystem")
+end
+
 -- A process that cannot set itself up: the download moves to a fork, and so
 -- does every later one.
 setup('error("not KOReader")')
@@ -189,4 +221,4 @@ print("PASS: a fresh process that cannot start hands its download to a fork")
 os.remove(target)
 os.remove(seen_path)
 os.execute("rm -r " .. root)
-print("fresh download tests passed")
+print("fresh worker tests passed")
