@@ -223,8 +223,13 @@ local function performRequest(self, operation, timeouts, callback, label, inline
         else finish(callback, ok, response, label) end
     end
     if inline then return complete(pcall(request)) end
+    -- Positions may use the worker's spare slot: they must not wait behind a
+    -- book download (cwng_network_worker.lua).
+    local urgent = timeouts == PROGRESS_TIMEOUTS
     -- A little longer than the socket's own limits, which are tried first.
-    Worker.start(function() complete(pcall(Worker.await, request, timeouts[1] + timeouts[2] + 30)) end)()
+    Worker.start(function()
+        complete(pcall(Worker.await, request, timeouts[1] + timeouts[2] + 30, urgent))
+    end)()
 end
 
 -- The worker runs with the garbage collector stopped (cwng_network_worker.lua).
@@ -766,6 +771,10 @@ function CWNGSyncClient:push_annotations(username, password, document, annotatio
     end, ANNOTATION_TIMEOUTS, callback, "CWNGSyncClient:push_annotations")
 end
 
+-- Another download is writing this file. The caller must leave it alone:
+-- removing it would break that download (delivery.lua compares this text).
+CWNGSyncClient.DOWNLOAD_IN_PROGRESS = "download already in progress"
+
 -- A whole book over slow Wi-Fi; the socket's own limits normally end it first.
 local DOWNLOAD_DEADLINE = 15 * 60
 local inflight_files = {}
@@ -773,7 +782,7 @@ local function offload(name, method)
     return function(self, ...)
         local args = { n = select("#", ...), ... }
         local path = (name == "download_file" or name == "download_delivery") and args[6]
-        if path and inflight_files[path] then return false, nil, nil, "download already in progress" end
+        if path and inflight_files[path] then return false, nil, nil, CWNGSyncClient.DOWNLOAD_IN_PROGRESS end
         if path then inflight_files[path] = true end
         local ran, ok, body, detail, reason, status = pcall(Worker.await, function()
             return method(self, unpack(args, 1, args.n))

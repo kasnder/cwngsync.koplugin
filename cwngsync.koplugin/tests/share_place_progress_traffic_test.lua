@@ -88,7 +88,7 @@ for _, method in ipairs({'getProgress','pullLibraryProgress','updateProgress'}) 
             getLastProgress=function() return 'page' end,getLastPercent=function() return .4 end,
         }
         local params = method=='pullLibraryProgress' and 'ensure_networking' or
-            method=='getProgress' and 'ensure_networking, interactive' or 'ensure_networking, interactive, on_suspend'
+            method=='getProgress' and 'ensure_networking, interactive' or 'ensure_networking, interactive'
         mainMethod(method,params,client)(plugin,false,true,false)
         assert(args,'caller made no progress request')
         local offset=method=='updateProgress' and 2 or 0

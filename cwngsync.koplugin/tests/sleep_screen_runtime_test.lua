@@ -353,6 +353,7 @@ local function testSleepScreen()
     desired.etag = '"manifest-manual"'
     asset_by_revision[desired.revision] = first_image
     plugin:syncEverythingNow()
+    finishWorkers()
     assertEqual(calls.authorize, 2, "manual Sync now authorizes immediately despite a recent automatic check")
     assertEqual(calls["PUT /syncs/sleep-screen/device"], 2, "manual Sync now reports capabilities immediately")
     assertEqual(calls["GET /syncs/sleep-screen"], 4, "manual Sync now checks the manifest immediately")
@@ -387,7 +388,11 @@ end
 
 local function testCachedReconnect()
     plugin:syncEverythingNow()
-    assertEqual(calls["GET " .. desired.download_path], 1, "manual sync initially retrieves the image")
+    runScheduled()
+    assertEqual(calls["GET " .. desired.download_path], nil, "Sync now keeps the transfer off the UI thread")
+    finishWorkers()
+    assertEqual(worker_calls["GET " .. desired.download_path], 1, "manual sync initially retrieves the image")
+    assertEqual(worker_calls["PUT /syncs/sleep-screen/device"], 1, "a manual sync always reports capabilities")
     calls, worker_calls = {}, {}
     settings.data = copy(settings.durable)
     package.loaded["main"] = nil

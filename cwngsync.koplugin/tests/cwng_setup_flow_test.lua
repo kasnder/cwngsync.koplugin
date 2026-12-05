@@ -47,6 +47,7 @@ stub("gettext", function(text) return text end)
 
 local function base(client) return client.service_url:gsub("/kosync$", "") end
 stub("CWNGSyncClient", {
+    notHttps = function(reason) return reason == "wantread" end,
     new = function(_, o)
         function o:pair_start(_, _, callback)
             asked[#asked + 1] = "pair " .. base(self)
@@ -335,5 +336,15 @@ testAnAddressTypedWithASchemeIsTakenAtItsWord()
 testAFailedAddressIsOfferedAgainWithoutTheGuessedScheme()
 testSigningInFindsAnHttpsOnlyServerToo()
 testAPasswordRefusedOverHttpIsNotSentAgain()
+
+-- A server address typed without a scheme is tried over https. A plain-HTTP
+-- server's answer says so, instead of blaming the Wi-Fi.
+do
+    local text = SetupFlow.unreachableText(nil, "https://192.168.1.20:8083", "wantread")
+    assert(text:find("192.168.1.20:8083 does not answer over https", 1, true), text)
+    assert(text:find("http://", 1, true), text)
+    text = SetupFlow.unreachableText(nil, "https://books.example.com", "timeout")
+    assert(text == "Could not reach books.example.com. Check the address and that this device is on Wi-Fi.", text)
+end
 
 print("cwng_setup_flow tests passed")

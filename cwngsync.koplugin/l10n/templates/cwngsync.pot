@@ -807,3 +807,7 @@ msgstr ""
 #: cwng_auto_sync.lua
 msgid "Keep server position"
 msgstr ""
+
+#: cwng_setup_flow.lua:102
+msgid "%1 does not answer over https. If your server uses plain HTTP, type its address with http:// in front, for example http://192.168.1.20:8083."
+msgstr ""

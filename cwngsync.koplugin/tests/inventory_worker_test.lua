@@ -35,8 +35,9 @@ local client = {report_inventory = function(_, _, _, _, _, items, free, total, c
     cb(true, {})
 end}
 local env = setmetatable({
-    CWNGSync=fake, Worker=worker, Device={model="test"}, logger={info=function() end},
+    CWNGSync=fake, Worker=worker, Device={model="test"}, logger={info=function() end, warn=function() end},
     ensureServerConfigured=function() return true end, NetworkMgr={isConnected=function() return true end},
+    UIManager={show=function() end}, InfoMessage={new=function(_, x) return x end}, T=function(s) return s end,
     require=function() return {new=function() return client end} end, _=function(s) return s end,
 }, {__index=_G})
 assert(load(method, "inventory", "t", env))()
@@ -59,4 +60,28 @@ begin()
 fake.settings.password="other"
 finish()
 assert(sent==1 and ended==false)
+fake.settings.password="test"
+
+-- A second caller while a scan runs joins it: one scan, both told.
+local joined
+begin()
+local first_job, first_resume = job, resume
+job = nil
+fake:reportInventory(false,false,function(ok) joined=ok end)
+assert(job==nil, "a second scan must not start while one runs")
+job, resume = first_job, first_resume
+finish()
+assert(sent==2 and ended==true and joined==true)
+
+-- An error after the scan still tells the caller, so the delivery check
+-- waiting on it releases its lock; the next scan can start.
+local original_new = env.require
+env.require=function() error("client unavailable") end
+begin()
+finish()
+assert(ended==false, "a failure must reach on_complete")
+env.require=original_new
+begin()
+finish()
+assert(sent==3 and ended==true)
 print("inventory_worker tests passed")

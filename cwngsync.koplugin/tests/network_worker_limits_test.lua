@@ -81,6 +81,42 @@ Worker.start(function() fetch(120000); completed = completed + 1 end)()
 run_until(function() return completed == 3 end)
 assert(most == 2 and holds == 0 and live == 0, "a queued waiter must retain its slot")
 
+-- A position request uses the spare slot instead of waiting behind two
+-- long transfers; a third ordinary request still waits.
+most = 0
+local long_done, urgent_done, third_started = 0, false, nil
+for _ = 1, 2 do
+    Worker.start(function() fetch(400000); long_done = long_done + 1 end)()
+end
+Worker.start(function()
+    Worker.await(function() return true end, nil, true)
+    urgent_done = true
+end)()
+Worker.start(function()
+    Worker.await(function() return true end)
+    third_started = long_done
+end)()
+run_until(function() return urgent_done end)
+assert(long_done == 0, "the urgent request finished while both transfers still ran")
+run_until(function() return third_started ~= nil end)
+assert(third_started >= 1, "an ordinary request waited for an ordinary slot")
+run_until(function() return long_done == 2 end)
+assert(most == 3 and holds == 0 and live == 0, "two transfers plus one urgent request, saw " .. most)
+print("PASS: a position request did not wait behind two transfers.")
+
+-- An idle transfer that throws while starting gives its slot and its standby
+-- hold back, so the next idle transfer and ordinary requests still run.
+local idle_ran = false
+Worker.whenIdle(function() error("could not start") end)
+assert(holds == 0, "a failed idle start releases its standby hold")
+Worker.whenIdle(function(free) idle_ran = true; free(); free() end)
+assert(idle_ran and holds == 0, "the slot came back and freeing twice is harmless")
+local after = false
+Worker.start(function() Worker.await(function() return true end); after = true end)()
+run_until(function() return after end)
+assert(live == 0 and holds == 0)
+print("PASS: a failed idle transfer released its slot.")
+
 -- A child past its deadline is killed and the caller gets a timeout.
 local outcome
 Worker.start(function()

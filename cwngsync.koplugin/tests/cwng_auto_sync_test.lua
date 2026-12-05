@@ -299,3 +299,57 @@ do
     assert(outcome and outcome[1]==true and not queue.A, "the next flush is not locked out and delivers")
 end
 print("position dialog and flush recovery tests passed")
+
+-- Going to sleep with a capture held for an unanswered pull: it is sent if
+-- the server still holds what the reader saw, and kept if it holds another
+-- device's newer place (there is no time to ask).
+do
+    local function sleeping(server)
+        local queue = { A={owner="O", document="A", file="/books/A.epub", seq=1, progress="here",
+            percentage=.4, awaiting_pull=true, pull_baseline="start"} }
+        local mock, uploaded = {}, nil
+        local plugin = setmetatable({
+            settings={username="reader",password="test"}, device_id="device",
+            isConfigured=function() return true end,
+            accountOwner=function() return "O" end, readPending=function() return queue end,
+            writePending=function(_,value) queue=value end, newSyncClient=function() return mock end,
+            recordOpenBook=function() return true, nil, "A" end,
+            pending_pull={document="A"},
+        }, {__index=AutoSync})
+        function mock:get_progress(_,_,_,_,_,cb) cb(true, server) end
+        function mock:update_progress(_,_,_,pos,_,_,_,cb) uploaded=pos; cb(true) end
+        plugin:sendOpenBookBeforeOffline()
+        return uploaded, queue.A, plugin
+    end
+    local uploaded, left, plugin = sleeping({progress="start", percentage=.1})
+    assert(uploaded=="here" and not left, "the held place goes before sleep")
+    assert(plugin.pending_pull==nil, "the pull's late answer has nothing left to decide")
+    uploaded, left = sleeping({progress="another", percentage=.8, device_id="phone", timestamp=1})
+    assert(not uploaded and left and left.awaiting_pull, "a real conflict waits for the reader")
+end
+
+-- The reader's answer to the conflict stands even if the book was captured
+-- again while the question was on screen (the device slept meanwhile).
+do
+    local entry = {owner="O", document="A", file="/books/A.epub", seq=1, progress="here",
+        percentage=.4, awaiting_pull=true, pull_baseline="start"}
+    local queue = { A=entry }
+    local mock = {}
+    local plugin = setmetatable({
+        settings={username="reader",password="test"}, isConfigured=function() return true end,
+        accountOwner=function() return "O" end, readPending=function() return queue end,
+        writePending=function(_,value) queue=value end, newSyncClient=function() return mock end,
+    }, {__index=AutoSync})
+    function mock:get_progress(_,_,_,_,_,cb) cb(true,{progress="another",percentage=.8}) end
+    local uploaded
+    function mock:update_progress(_,_,_,pos,_,_,_,cb) uploaded=pos; cb(true) end
+    local dialogs = {}
+    package.loaded["ui/uimanager"].show=function(_,dialog) dialogs[#dialogs+1]=dialog end
+    plugin:flushPending(nil, true)
+    assert(#dialogs==1)
+    queue.A = {owner="O", document="A", file="/books/A.epub", seq=2, progress="here",
+        percentage=.4, awaiting_pull=true, pull_baseline="start"}
+    dialogs[1].ok_callback()
+    assert(uploaded=="here" and not queue.A and #dialogs==1, "the choice is applied, not asked again")
+end
+print("held position at sleep tests passed")

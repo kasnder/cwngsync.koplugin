@@ -382,17 +382,72 @@ function AutoSync:deliverPending(client, entry, done, isCurrent, inline)
     continue()
 end
 
+-- Whether a capture held for a pull can go to the server without asking the
+-- reader. "safe": the server holds no position, or still the one the reader
+-- saw when the pull started (or this capture's own). "conflict", with the
+-- server's percentage: it holds a different one. nil and a reason: the answer
+-- does not say.
+local function heldVerdict(entry, ok, body, reason)
+    if not ok then
+        if reason == "HTTP 404" then return "safe" end
+        return nil, reason or "position comparison failed"
+    end
+    local remote = decodeBody(body)
+    if type(remote) ~= "table" then return nil, "invalid position response" end
+    if entry.percentage == nil then return "safe" end
+    if remote.percentage == nil then
+        if next(remote) == nil or remote.book_known == false then return "safe" end
+        -- Some clients receive metadata even when there is no position.
+        if remote.position_kinds_available then return nil, "server position unavailable" end
+        if not remote.progress then return "safe" end
+        return nil, "invalid position response"
+    end
+    if remote.progress ~= nil and (remote.progress == entry.pull_baseline or remote.progress == entry.progress) then
+        return "safe"
+    end
+    local percentage = tonumber(remote.percentage)
+    if not percentage then return nil, "invalid position response" end
+    return "conflict", percentage
+end
+
 -- Make a bounded last-chance push while Wi-Fi is still available.
 function AutoSync:sendOpenBookBeforeOffline()
     local _, _, document = self:recordOpenBook(true)
     if not document or not NetworkMgr:isConnected() then return end
     local entry = self:readPending()[document]
-    if not entry or entry.awaiting_pull or (entry.owner ~= nil and entry.owner ~= self:accountOwner()) then return end
+    if not entry or (entry.owner ~= nil and entry.owner ~= self:accountOwner()) then return end
     if not entry.status and (entry.progress == nil or entry.percentage == nil) then return end
+    -- The reader is deciding a conflict for this book on screen.
+    if entry.awaiting_pull and shared.choosing[document] then return end
 
     local seq = entry.seq
     local delivered, err = pcall(function()
-        self:deliverPending(self:newSyncClient(), entry, function(ok, reason, settled)
+        local client = self:newSyncClient()
+        if entry.awaiting_pull then
+            -- Held for a pull that has not settled (still waiting for a worker,
+            -- or failed). There is no time to ask the reader now, so the
+            -- capture goes only if the server still holds what the reader saw.
+            local verdict
+            client:get_progress(self.settings.username, self.settings.password, document,
+                Device.model, self.device_id, function(ok, body, reason)
+                    verdict = heldVerdict(entry, ok, body, reason)
+                end, true)
+            if verdict ~= "safe" then
+                logger.info("CWNGSync: held position kept for a comparison after waking")
+                return
+            end
+            local queue = self:readPending()
+            local current = queue[document]
+            if not current or current.seq ~= seq then return end
+            current.awaiting_pull, current.pull_baseline = nil, nil
+            self:writePending(queue)
+            entry = current
+            -- The pull's answer, if it still comes, has nothing left to decide.
+            if self.pending_pull and self.pending_pull.document == document then
+                self.pending_pull = nil
+            end
+        end
+        self:deliverPending(client, entry, function(ok, reason, settled)
             local current = self:readPending()
             if Pending.settle(current, document, seq, settled) then self:writePending(current) end
             if not ok then logger.info("CWNGSync: queued sync kept for later:", reason) end
@@ -412,25 +467,10 @@ function AutoSync:compareHeld(client, entry, done)
     end
     local function compare(ok, body, reason)
         if self:accountOwner() ~= owner then return answer(nil, "account changed") end
-        if not ok then
-            if reason == "HTTP 404" then return answer(true) end
-            return answer(nil, reason or "position comparison failed")
-        end
-        local remote = decodeBody(body)
-        if type(remote) ~= "table" then return answer(nil, "invalid position response") end
-        if entry.percentage == nil then return answer(true) end
-        if remote.percentage == nil then
-            if next(remote) == nil or remote.book_known == false then return answer(true) end
-            -- Some clients receive metadata even when there is no position.
-            if remote.position_kinds_available then return answer(nil, "server position unavailable") end
-            if not remote.progress then return answer(true) end
-            return answer(nil, "invalid position response")
-        end
-        if remote.progress ~= nil and (remote.progress == entry.pull_baseline or remote.progress == entry.progress) then
-            return answer(true)
-        end
-        local percentage = tonumber(remote.percentage)
-        if not percentage then return answer(nil, "invalid position response") end
+        local verdict, detail = heldVerdict(entry, ok, body, reason)
+        if verdict == "safe" then return answer(true) end
+        if verdict ~= "conflict" then return answer(nil, detail) end
+        local percentage = detail
         local ConfirmBox = require("ui/widget/confirmbox")
         local _ = require("cwng_l10n")
         local name = (entry.file or entry.document):match("[^/]+$")
@@ -559,7 +599,10 @@ function AutoSync:flushPending(on_done, retry_held)
                 end
                 local current = self:readPending()
                 local entry = current[held.document]
-                if entry and entry.seq == held.seq and entry.awaiting_pull then
+                -- A reader's answer stands even if the book was captured
+                -- again while the question was on screen (the device slept):
+                -- the dialog blocks reading, so that capture is the same place.
+                if entry and entry.awaiting_pull and (entry.seq == held.seq or waiting_for_choice) then
                     entry.awaiting_pull, entry.pull_baseline = nil, nil
                     if chosen_at then entry.captured_at = chosen_at end
                     if not use_local then
@@ -685,7 +728,7 @@ function AutoSync:syncEverythingNow()
         return
     end
     NetworkMgr:runWhenConnected(function()
-        self:syncSleepScreen()
+        self:syncSleepScreen(false, true)
         local InfoMessage = require("ui/widget/infomessage")
         local T = require("ffi/util").template
         local _ = require("cwng_l10n")

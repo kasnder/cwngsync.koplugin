@@ -846,6 +846,9 @@ function CWNGSync:doLogin(username, password, menu)
         UIManager:show(InfoMessage:new{
             text = _("Logged in to NextGen server."),
         })
+    elseif reason then
+        -- No answer from the server (reason is set only then).
+        UIManager:show(InfoMessage:new{ text = self:unreachableText(self.settings.server, reason) })
     else
         UIManager:show(InfoMessage:new{
             text = getBodyMessage(body, _("Unknown server error")),
@@ -1215,6 +1218,11 @@ function CWNGSync:buildInventory(paths, root_path, garbage_budget)
     return inventory
 end
 
+-- The scan runs in a worker: hashing a large library on an SD card takes
+-- minutes. One scan at a time; a caller that arrives meanwhile gets its result.
+local INVENTORY_DEADLINE = 15 * 60
+local inventory_waiters
+
 function CWNGSync:reportInventory(interactive, ensure_networking, on_complete)
     if not self.settings.password then
         if interactive then
@@ -1233,58 +1241,90 @@ function CWNGSync:reportInventory(interactive, ensure_networking, on_complete)
         return
     end
 
-    local owner, password = self:accountOwner(), self.settings.password
-    local scanned, inventory, free_space, total_space = pcall(Worker.await, function()
-        local paths, root_path = self:getInventoryBooks()
-        if not root_path then error("library folder unavailable") end
-        local items = self:buildInventory(paths, root_path, collectgarbage("count") + 4096)
-        return items, self:getStorageSpace(root_path)
-    end, 300)
-    if not scanned or self:accountOwner() ~= owner or self.settings.password ~= password
-            or not NetworkMgr:isConnected() then
-        local reason = scanned and _("Connection changed during inventory") or _("Library scan failed")
-        if interactive then UIManager:show(InfoMessage:new{ text = reason, timeout = 5 }) end
-        if on_complete then on_complete(false, nil, reason) end
+    local waiter = { interactive = interactive, on_complete = on_complete }
+    if inventory_waiters then
+        table.insert(inventory_waiters, waiter)
         return
     end
-    local CWNGSyncClient = require("CWNGSyncClient")
-    local client = CWNGSyncClient:new{
-        service_url = self.settings.server .. "/kosync",
-        service_spec = self.path .. "/api.json"
-    }
-    client:report_inventory(
-        self.settings.username,
-        self.settings.password,
-        Device.model,
-        self.device_id,
-        inventory,
-        free_space,
-        total_space,
-        function(ok, body, reason)
-            if ok and type(body) == "table" then
-                logger.info("CWNGSync: device inventory reported", {
-                    accepted = body.accepted,
-                    matched = body.matched,
-                })
-                if interactive then
+    local waiters = { waiter }
+    inventory_waiters = waiters
+    -- Every caller hears the outcome exactly once, whatever fails: the
+    -- delivery check waits on it holding its lock.
+    local finished = false
+    local function finish(ok, body, reason, failure_text)
+        if finished then return end
+        finished = true
+        if inventory_waiters == waiters then inventory_waiters = nil end
+        if ok then
+            logger.info("CWNGSync: device inventory reported", {
+                accepted = body.accepted,
+                matched = body.matched,
+            })
+        else
+            logger.warn("CWNGSync: device inventory report failed", reason or "unknown error")
+        end
+        for _, w in ipairs(waiters) do
+            local told, err = pcall(function()
+                if w.interactive then
                     UIManager:show(InfoMessage:new{
-                        text = T(_("Device library reported: %1 books, %2 matched."),
-                            body.accepted or 0, body.matched or 0),
-                        timeout = 4,
+                        text = ok and T(_("Device library reported: %1 books, %2 matched."),
+                                body.accepted or 0, body.matched or 0)
+                            or failure_text
+                            or T(_("Device library report failed: %1"), reason or _("unknown error")),
+                        timeout = ok and 4 or 5,
                     })
                 end
-                if on_complete then on_complete(true, body) end
-            else
-                logger.warn("CWNGSync: device inventory report failed", reason or "unknown error")
-                if interactive then
-                    UIManager:show(InfoMessage:new{
-                        text = T(_("Device library report failed: %1"), reason or _("unknown error")),
-                        timeout = 5,
-                    })
+                if w.on_complete then
+                    if ok then w.on_complete(true, body) else w.on_complete(false, body, reason) end
                 end
-                if on_complete then on_complete(false, body, reason) end
-            end
-        end)
+            end)
+            if not told then logger.warn("CWNGSync: inventory callback failed", err) end
+        end
+    end
+
+    local ran, err = pcall(function()
+        local owner, password = self:accountOwner(), self.settings.password
+        local scanned, inventory, free_space, total_space = pcall(Worker.await, function()
+            local paths, root_path = self:getInventoryBooks()
+            if not root_path then error("library folder unavailable") end
+            local items = self:buildInventory(paths, root_path, collectgarbage("count") + 4096)
+            return items, self:getStorageSpace(root_path)
+        end, INVENTORY_DEADLINE)
+        if not scanned then
+            logger.warn("CWNGSync: library scan failed", inventory)
+            local reason = _("Library scan failed")
+            return finish(false, nil, reason, reason)
+        end
+        if self:accountOwner() ~= owner or self.settings.password ~= password
+                or not NetworkMgr:isConnected() then
+            local reason = _("Connection changed during inventory")
+            return finish(false, nil, reason, reason)
+        end
+        local CWNGSyncClient = require("CWNGSyncClient")
+        local client = CWNGSyncClient:new{
+            service_url = self.settings.server .. "/kosync",
+            service_spec = self.path .. "/api.json"
+        }
+        client:report_inventory(
+            self.settings.username,
+            self.settings.password,
+            Device.model,
+            self.device_id,
+            inventory,
+            free_space,
+            total_space,
+            function(ok, body, reason)
+                if ok and type(body) == "table" then
+                    finish(true, body)
+                else
+                    finish(false, body, reason)
+                end
+            end)
+    end)
+    if not ran then
+        logger.warn("CWNGSync: device inventory failed", err)
+        finish(false, nil, tostring(err))
+    end
 end
 
 CWNGSync.reportInventory = Worker.start(CWNGSync.reportInventory)
@@ -1994,7 +2034,7 @@ function CWNGSync:syncToProgress(position)
     self:recordOpenedPosition()
 end
 
-function CWNGSync:updateProgress(ensure_networking, interactive, on_suspend)
+function CWNGSync:updateProgress(ensure_networking, interactive)
     if not self.settings.username or not self.settings.password then
         if interactive then
             promptLogin()
@@ -2019,7 +2059,7 @@ function CWNGSync:updateProgress(ensure_networking, interactive, on_suspend)
         return
     end
 
-    if ensure_networking and NetworkMgr:willRerunWhenOnline(function() self:updateProgress(ensure_networking, interactive, on_suspend) end) then
+    if ensure_networking and NetworkMgr:willRerunWhenOnline(function() self:updateProgress(ensure_networking, interactive) end) then
         return
     end
 
@@ -2078,28 +2118,6 @@ function CWNGSync:updateProgress(ensure_networking, interactive, on_suspend)
         if interactive then showSyncError() end
         if err then logger.dbg("err:", err) end
         logger.dbg("CWNGSync: [Push] request setup failed for", current_file, err)
-    else
-        -- This is solely for onSuspend's sake, to clear the ghosting left by the "Connected" InfoMessage
-        if on_suspend then
-            -- Our top-level widget should be the "Connected to network" InfoMessage from NetworkMgr's reconnectOrShowNetworkMenu
-            local widget = UIManager:getTopmostVisibleWidget()
-            if widget and widget.modal and widget.tag == "NetworkMgr" and not widget.dismiss_callback then
-                -- We want a full-screen flash on dismiss
-                widget.dismiss_callback = function()
-                    -- Enqueued, because we run before the InfoMessage's close
-                    UIManager:setDirty(nil, "full")
-                end
-            end
-        end
-    end
-
-    if on_suspend then
-        -- NOTE: We want to murder Wi-Fi once we're done in this specific case (i.e., Suspend),
-        --       because some of our hasWifiManager targets will horribly implode when attempting to suspend with the Wi-Fi chip powered on,
-        --       and they'll have attempted to kill Wi-Fi well before *we* run (e.g., in `Device:onPowerEvent`, *before* actually sending the Suspend Event)...
-        if Device:hasWifiManager() then
-            NetworkMgr:disableWifi()
-        end
     end
 
     self.push_timestamp = now
@@ -2286,10 +2304,19 @@ function CWNGSync:getProgress(ensure_networking, interactive)
                 })
             end
             local entry = self:readPending()[doc_digest]
-            local differs = remote.kind == "locator" and body.progress ~= progress
-                or tonumber(body.percentage) ~= percentage
-            if (self.ui:getCurrentPage() ~= requested_page or (entry and entry.awaiting_pull))
-                and differs then
+            -- Compared as the rest of this function compares them: rounded.
+            local differs = (remote.kind == "locator" and body.progress ~= progress)
+                or Math.roundPercent(tonumber(body.percentage) or 0) ~= Math.roundPercent(percentage)
+            -- The server still holds where the book was when the pull started:
+            -- the reader saw that place and has read on from it, so there is
+            -- nothing to choose between. What they read meanwhile is sent.
+            if not interactive and differs and body.progress ~= nil and request.baseline ~= nil
+                    and tostring(body.progress) == tostring(request.baseline) then
+                logger.dbg("CWNGSync: [Pull] end for", current_file, "reader moved on from the server's position")
+                release(false)
+                return
+            end
+            if differs and (self.ui:getCurrentPage() ~= requested_page or (entry and entry.awaiting_pull)) then
                 offer(T(_("Resume at the saved position (%1%) or keep reading here?"),
                     Math.round(tonumber(body.percentage) * 100)))
                 return

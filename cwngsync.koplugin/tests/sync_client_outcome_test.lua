@@ -239,4 +239,13 @@ testSuccessCarriesNoReason()
 testFailuresReadAsPlainWordsOnScreen()
 testTheLibraryListWaitsAsLongAsItIsTold()
 
+-- delivery.lua has no KOReader dependencies and compares this text itself.
+do
+    local f = assert(io.open("../delivery.lua"))
+    local source = f:read("*a")
+    f:close()
+    assert(source:find('reason ~= "' .. CWNGSyncClient.DOWNLOAD_IN_PROGRESS .. '"', 1, true),
+        "delivery.lua must leave an in-progress download's file alone")
+end
+
 print("sync_client outcome-reporting tests passed")

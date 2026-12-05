@@ -117,9 +117,30 @@ local function testTruncatedDownloadNeverReachesTheFinalPath()
     assertEqual(receipt_writes, 0, "no durable receipt describes rejected bytes")
 end
 
+-- The library may be fetching this book's cover into the same temporary
+-- file. A delivery told so must leave that file alone.
+local function testAnotherDownloadsFileIsLeftAlone()
+    local files, attributes = newFilesystem()
+    local temp = "/books/Queued Book.epub.cwngsync.part"
+    files[temp] = "cover being written"
+    local installed, reason = Delivery.install({ id = 9, filename = "Queued Book.epub", size = 14 }, "/books", {
+        attributes = attributes,
+        digest = function(path) return digestFor(files, path) end,
+        sanitize = function(name) return name end,
+        remove = function(path) files[path] = nil end,
+        persist_receipt = function() return true end,
+        rename = function() error("nothing to rename") end,
+        download = function() return false, nil, nil, "download already in progress" end,
+    })
+    assertEqual(installed, nil, "the delivery waits for a later run")
+    assertEqual(reason, "download already in progress", "and says why")
+    assertEqual(files[temp], "cover being written", "the other download's file is untouched")
+end
+
 local tests = {
     testInterruptedAfterRenameReusesOneAtomicFile,
     testTruncatedDownloadNeverReachesTheFinalPath,
+    testAnotherDownloadsFileIsLeftAlone,
 }
 
 for _, test in ipairs(tests) do test() end

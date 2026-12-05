@@ -268,7 +268,8 @@ local function runBackground(plugin, sync)
         if not ok or coroutine.status(thread) == "dead" then return finish() end
 
         local json = require("json")
-        local function launch(release)
+        -- release() gives the worker slot back; it is safe to call twice.
+        local function transfer(release)
             if not current() then release(); return finish() end
             local created, result_path = pcall(os.tmpname)
             if not created or not result_path then
@@ -320,6 +321,16 @@ local function runBackground(plugin, sync)
                 advance(packet.success, packet.result, packet.reason, packet.reported)
             end
             UIManager:scheduleIn(WORKER_POLL_INTERVAL, poll)
+        end
+        local function launch(release)
+            local started, err = pcall(transfer, release)
+            if not started then
+                -- Otherwise the job stays registered and no automatic
+                -- sleep-screen sync would start again.
+                logger.warn("CWNGSync: could not start sleep screen worker", err)
+                release()
+                finish()
+            end
         end
         job.cancel_wait = require("cwng_network_worker").whenIdle(launch)
     end
@@ -507,11 +518,18 @@ local function sync(plugin, request, target, automatic)
     return called and success, reason
 end
 
-function Sleep:syncSleepScreen(automatic)
+-- automatic: an unprompted sync, which may skip a recent capability report.
+-- background: run the transfer in a worker (always, when automatic). Only a
+-- caller that needs the outcome now runs it in the UI process.
+function Sleep:syncSleepScreen(automatic, background)
     if busy or not self:isConfigured() or not NetworkMgr:isConnected() then return end
-    if automatic then
-        if background_job then return end
-        return runBackground(self, function(request, target) sync(self, request, target, true) end)
+    if automatic or background then
+        if background_job then
+            if automatic then return end
+            -- A sync the reader asked for replaces an automatic one.
+            self:cancelSleepScreenSync()
+        end
+        return runBackground(self, function(request, target) sync(self, request, target, automatic) end)
     end
     self:cancelSleepScreenSync()
     busy = true

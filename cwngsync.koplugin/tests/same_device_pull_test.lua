@@ -56,7 +56,7 @@ local function pull(opts)
     local reader = {instance=ui}
     local queue = opts.queue or {}
     local env = {
-        pcall = pcall, type = type, tonumber = tonumber, require = function(name)
+        pcall = pcall, type = type, tonumber = tonumber, tostring = tostring, require = function(name)
             if name == "apps/reader/readerui" then return reader end
             if name == "CWNGSyncClient" then
                 local Client = {
@@ -262,3 +262,23 @@ do
     assert(seen.plugin.pending_pull and seen.plugin.pending_pull.failed, "a body that is not a table is a failed pull")
 end
 print("unusable pull answers tests passed")
+
+-- Opened where the server already was, then read on during the pull: the
+-- reader has nothing to choose, and the page they reached is sent.
+local opts = { remote = ownPush(.4, "page-40"), local_percent = .4, local_progress = "page-40", delay = true }
+local moved = pull(opts)
+moved.turn()
+opts.local_percent, opts.local_progress = .41, "page-41"
+moved.reply()
+assert(moved.confirms == 0, "reading on from the server's position asks nothing")
+assert(not moved.synced_to and not moved.pending().awaiting_pull, "the newer place is released for sending")
+
+-- The same for another device's position the book had already been moved to.
+local other = ownPush(.4, "page-40"); other.device, other.device_id = "Pixel", "phone-id"
+opts = { remote = other, local_percent = .4, local_progress = "page-40", delay = true }
+moved = pull(opts)
+moved.turn()
+opts.local_percent, opts.local_progress = .41, "page-41"
+moved.reply()
+assert(moved.confirms == 0 and not moved.synced_to and not moved.pending().awaiting_pull)
+print("moved-on pull tests passed")

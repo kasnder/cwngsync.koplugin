@@ -95,6 +95,16 @@ function SetupFlow:showLibrary()
     self:showHome()
 end
 
+-- Why a sign-in got no answer, for the screen. An address typed without a
+-- scheme is tried over https, so a plain-HTTP server needs http:// typed.
+function SetupFlow:unreachableText(server, reason)
+    if CWNGSyncClient.notHttps(reason) then
+        return T(_("%1 does not answer over https. If your server uses plain HTTP, type its address with http:// in front, for example http://192.168.1.20:8083."),
+            hostOf(server))
+    end
+    return T(_("Could not reach %1. Check the address and that this device is on Wi-Fi."), hostOf(server))
+end
+
 -- Verify credentials with the server, then keep them and turn everything on.
 -- on_done(ok, why) with why = "rejected" (the server said no) or
 -- "unreachable" (no answer).
@@ -110,8 +120,9 @@ function SetupFlow:connectWith(config, how, on_done)
             if self.checkBuiltinProgressSync then self:checkBuiltinProgressSync() end
         end
         local why = (called and reason == nil) and "rejected" or "unreachable"
-        logger.warn("CWNGSync: connection check failed", how, why, called and reason or authorized)
-        if on_done then on_done(false, why) end
+        local detail = called and reason or authorized
+        logger.warn("CWNGSync: connection check failed", how, why, detail)
+        if on_done then on_done(false, why, detail) end
         return
     end
     if (self.settings.server ~= config.server or self.settings.username ~= config.username)
@@ -227,12 +238,12 @@ function SetupFlow:showConnectChoices()
                     self:askServer(function(server)
                         self:login(nil, function(username, password)
                             self:connectWith({ server = server, username = username, password = password },
-                                "sign-in", function(ok, why)
+                                "sign-in", function(ok, why, detail)
                                     if ok then return end
                                     UIManager:show(InfoMessage:new{
                                         text = why == "rejected"
                                             and _("That username or password was not accepted. Try again from Tools ▸ CWNG library ▸ Connect this device.")
-                                            or T(_("Could not reach %1. Check the address and that this device is on Wi-Fi."), hostOf(server)),
+                                            or self:unreachableText(server, detail),
                                     })
                                 end)
                         end)
