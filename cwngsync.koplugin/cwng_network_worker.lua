@@ -15,6 +15,15 @@
 -- few hundred bytes each way. Without it a position waits behind two book
 -- downloads or a library scan, and everything the reader does meanwhile is
 -- held back until the comparison it waits for has an answer.
+--
+-- A book download is the one transfer that cannot avoid the collector: every
+-- chunk it receives is new garbage. In a fork that collection copies the
+-- whole inherited heap, so a download there can cost as much memory as
+-- KOReader itself. Where KOReader's own ./luajit can be started (Kindle, Kobo,
+-- PocketBook, desktop), a download instead runs in a fresh process that
+-- inherits nothing: the fork is replaced by exec() before it touches a page.
+-- Elsewhere (Android has no such binary), or once a fresh process has failed
+-- to start, downloads run in a fork as before.
 local UI = require("ui/uimanager")
 local ffiutil = require("ffi/util")
 local buffer = require("string.buffer")
@@ -29,6 +38,9 @@ local DEFAULT_DEADLINE = 120
 local POLL_INTERVAL = 0.1
 
 local running, ordinary = 0, 0
+-- nil: not checked yet; false: fresh processes are not available.
+local fresh_root
+local lfs
 local waiting, waiting_urgent = {}, {}
 
 function Worker.start(fn)
@@ -104,9 +116,130 @@ function Worker.whenIdle(task)
     end
 end
 
+-- KOReader's directory, if a fresh ./luajit can be started from it: the
+-- current directory, where KOReader's start scripts put it.
+function Worker.freshRoot()
+    if fresh_root == nil then
+        fresh_root = false
+        local has_lfs, module = pcall(require, "libs/libkoreader-lfs")
+        lfs = has_lfs and module or nil
+        local dir = lfs and lfs.currentdir()
+        if dir then
+            local function exists(name)
+                local file = io.open(dir .. "/" .. name, "rb")
+                if file then file:close() end
+                return file ~= nil
+            end
+            if exists("luajit") and exists("setupkoenv.lua") then fresh_root = dir end
+        end
+    end
+    return fresh_root or nil
+end
+
+-- Replace the forked child with ./luajit running `fresh.script`. Its stdin
+-- is the pipe the parent writes `fresh.input` to; its stdout is the reply file.
+local function execFresh(root, fresh, reply, output_fd, input_fd, cwd)
+    local ffi = require("ffi")
+    local C = ffi.C
+    require("ffi/posix_h")
+    -- setupkoenv's paths are relative to KOReader's directory.
+    pcall(ffi.cdef, "int chdir(const char *);")
+    if C.chdir(root) ~= 0 then C._exit(127) end
+    local luajit = root .. "/luajit"
+    local script = fresh.script
+    if script:sub(1, 1) ~= "/" then script = (cwd or root) .. "/" .. script end
+    -- The reply goes to the file; this pipe back to the parent is unused.
+    C.close(output_fd)
+    if C.dup2(input_fd, 0) < 0 or C.dup2(C.fileno(reply), 1) < 0 then C._exit(127) end
+    C.close(input_fd)
+    C.execl(luajit, luajit, script, nil)
+    -- exec failed: no reply tells the parent to fall back to a fork.
+    C._exit(127)
+end
+
+-- Start one child for the slot already taken. Returns its pid, the reply
+-- file and nil, or nil and nil and a reason.
+local function spawn(task, fresh)
+    -- An anonymous file can hold a manifest larger than a pipe buffer.
+    local reply = io.tmpfile()
+    if not reply then return nil, nil, "CWNG could not allocate worker reply" end
+    local root = fresh and Worker.freshRoot()
+    -- A relative script path is relative to where KOReader runs now.
+    local cwd = root and lfs.currentdir() or nil
+    local started_worker, worker_pid, output_fd, input_fd
+    if root then
+        started_worker, worker_pid, output_fd, input_fd = pcall(ffiutil.runInSubProcess,
+            function(_, child_write_fd, child_read_fd)
+                execFresh(root, fresh, reply, child_write_fd, child_read_fd, cwd)
+            end, "bidi")
+    else
+        started_worker, worker_pid = pcall(ffiutil.runInSubProcess, function()
+            collectgarbage("stop")
+            local result = pack(pcall(task))
+            if not result[1] then
+                result = pack(false, "CWNG network worker failed: " .. tostring(result[2]))
+            end
+            assert(reply:write(buffer.encode(result)))
+            assert(reply:flush())
+        end)
+    end
+    local pid = started_worker and tonumber(worker_pid)
+    if not pid or pid <= 0 then
+        reply:close()
+        return nil, nil, "CWNG could not start network worker"
+    end
+    if output_fd then require("ffi").C.close(output_fd) end
+    if input_fd then
+        -- Written and closed before anything else can fork, so no other
+        -- child inherits this end and holds the request open. A request is
+        -- far smaller than a pipe buffer, so this does not block.
+        ffiutil.writeToFD(input_fd, fresh.input, true)
+    end
+    return pid, reply, nil, root and true or false
+end
+
+-- Wait in the coroutine for the child to end. Returns ok and the decoded
+-- result, or false and a reason; `silent` is true when the child wrote no
+-- reply at all.
+local function collect(co, pid, reply, deadline)
+    local started = os.time()
+    local killed = false
+    local function poll()
+        if not ffiutil.isSubProcessDone(pid) then
+            if not killed and os.time() - started > deadline and ffiutil.terminateSubProcess then
+                killed = true
+                logger.warn("CWNG network worker timed out after", deadline, "seconds")
+                ffiutil.terminateSubProcess(pid)
+            end
+            UI:scheduleIn(POLL_INTERVAL, poll)
+            return
+        end
+        local ok, result = pcall(function()
+            assert(reply:seek("set", 0))
+            local data = reply:read("*a")
+            if not data or data == "" then return nil end
+            return buffer.decode(data)
+        end)
+        reply:close()
+        local resumed, err
+        if killed then
+            resumed, err = coroutine.resume(co, false, "timeout: the request took too long")
+        elseif not ok or result == nil then
+            resumed, err = coroutine.resume(co, false, "CWNG network worker returned no reply", ok)
+        else
+            resumed, err = coroutine.resume(co, true, result)
+        end
+        if not resumed then logger.warn("CWNG background continuation:", err) end
+    end
+    UI:scheduleIn(POLL_INTERVAL, poll)
+    return coroutine.yield()
+end
+
 -- deadline: seconds the child may run before it is killed.
 -- urgent: a small, time-sensitive request that may use the spare slot.
-function Worker.await(task, deadline, urgent)
+-- fresh: optional { script = path, input = string }: run the script in a
+-- fresh LuaJIT process where one can be started, else `task` in a fork.
+function Worker.await(task, deadline, urgent, fresh)
     local co = assert(coroutine.running(), "CWNG network request outside continuation")
     deadline = deadline or DEFAULT_DEADLINE
     urgent = urgent and true or false
@@ -118,58 +251,26 @@ function Worker.await(task, deadline, urgent)
         queue[#queue + 1] = co
         coroutine.yield()
     end
-    -- An anonymous file can hold a manifest larger than a pipe buffer.
-    local reply = io.tmpfile()
-    if not reply then
+    local function stop(reason)
         release(urgent)
         UI:allowStandby()
-        error("CWNG could not allocate worker reply")
+        error(reason)
     end
-    local started_worker, worker_pid = pcall(ffiutil.runInSubProcess, function()
-        collectgarbage("stop")
-        local result = pack(pcall(task))
-        if not result[1] then
-            result = pack(false, "CWNG network worker failed: " .. tostring(result[2]))
-        end
-        assert(reply:write(buffer.encode(result)))
-        assert(reply:flush())
-    end)
-    local pid = started_worker and tonumber(worker_pid)
-    if not pid or pid <= 0 then
-        reply:close()
-        release(urgent)
-        UI:allowStandby()
-        error("CWNG could not start network worker")
+    local pid, reply, failure, was_fresh = spawn(task, fresh)
+    if not pid then stop(failure) end
+    local ok, result, silent = collect(co, pid, reply, deadline)
+    if not ok and was_fresh and silent then
+        -- The fresh process could not set itself up (or exec failed): use
+        -- forks from now on, and run this request in one.
+        logger.warn("CWNG fresh download process failed to start; using a fork")
+        fresh_root = false
+        pid, reply, failure = spawn(task, nil)
+        if not pid then stop(failure) end
+        ok, result = collect(co, pid, reply, deadline)
     end
-    local started = os.time()
-    local killed = false
-    local function collect()
-        if not ffiutil.isSubProcessDone(pid) then
-            if not killed and os.time() - started > deadline and ffiutil.terminateSubProcess then
-                killed = true
-                logger.warn("CWNG network worker timed out after", deadline, "seconds")
-                ffiutil.terminateSubProcess(pid)
-            end
-            UI:scheduleIn(POLL_INTERVAL, collect)
-            return
-        end
-        local ok, result = pcall(function()
-            assert(reply:seek("set", 0))
-            return buffer.decode(assert(reply:read("*a")))
-        end)
-        reply:close()
-        release(urgent)
-        UI:allowStandby()
-        if killed then
-            result = pack(false, "timeout: the request took too long")
-        elseif not ok then
-            result = pack(false, "CWNG network worker returned no reply")
-        end
-        local resumed, err = coroutine.resume(co, unpack(result, 1, result.n))
-        if not resumed then logger.warn("CWNG background continuation:", err) end
-    end
-    UI:scheduleIn(POLL_INTERVAL, collect)
-    local result = pack(coroutine.yield())
+    release(urgent)
+    UI:allowStandby()
+    if not ok then error(result) end
     if not result[1] then error(result[2]) end
     return unpack(result, 2, result.n)
 end
