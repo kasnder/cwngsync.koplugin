@@ -33,6 +33,18 @@ function Worker.start(fn)
     end
 end
 
+-- The optional sleep-screen transfer yields to ordinary work. Its own
+-- cancellation/timeout code keeps the reservation until it reaps the child.
+local idle_task
+local function startIdleTask()
+    if running == 0 and idle_task then
+        local task = idle_task
+        idle_task = nil
+        running = running + 1
+        task()
+    end
+end
+
 local function release()
     -- A woken waiter inherits this slot until its scheduled callback runs.
     local nextco = table.remove(waiting, 1)
@@ -43,6 +55,17 @@ local function release()
         end)
     else
         running = running - 1
+        if running == 0 and idle_task then UI:scheduleIn(0, startIdleTask) end
+    end
+end
+
+function Worker.whenIdle(task)
+    assert(not idle_task, "sleep-screen transfer already waiting")
+    local function start() task(release) end
+    idle_task = start
+    startIdleTask()
+    return function()
+        if idle_task == start then idle_task = nil end
     end
 end
 

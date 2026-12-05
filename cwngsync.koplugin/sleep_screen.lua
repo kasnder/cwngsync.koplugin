@@ -233,6 +233,7 @@ end
 
 function Sleep:cancelSleepScreenSync()
     if not background_job then return end
+    if background_job.cancel_wait then background_job.cancel_wait() end
     stopWorker(background_job)
     background_job = nil
 end
@@ -266,54 +267,61 @@ local function runBackground(plugin, sync)
         if not ok then logger.warn("CWNGSync: sleep screen worker failed") end
         if not ok or coroutine.status(thread) == "dead" then return finish() end
 
-        local created, result_path = pcall(os.tmpname)
-        if not created or not result_path then
-            logger.warn("CWNGSync: could not create sleep screen worker result file")
-            return finish()
-        end
         local json = require("json")
-        local started_worker, worker_pid = pcall(ffiUtil.runInSubProcess, function()
-            -- See cwng_network_worker.lua: a collection here copies the heap.
-            collectgarbage("stop")
-            local success, result, reason, reported = task()
-            local encoded = json.encode({ success = success, result = result, reason = reason, reported = reported })
-            local file = io.open(result_path, "wb")
-            if not file then return end
-            file:write(encoded)
-            file:close()
-        end)
-        local pid = started_worker and tonumber(worker_pid)
-        if not pid or pid <= 0 then
-            os.remove(result_path)
-            logger.warn("CWNGSync: could not start sleep screen worker")
-            return finish()
-        end
-        job.pid = pid
-        local started = os.time()
-        local function poll()
-            if not ffiUtil.isSubProcessDone(pid) then
-                if not current() or os.time() - started >= WORKER_TIMEOUT then
-                    stopWorker(job)
-                end
-                UIManager:scheduleIn(WORKER_POLL_INTERVAL, poll)
-                return
-            end
-            job.pid = nil
-            if not current() then
-                os.remove(result_path)
+        local function launch(release)
+            if not current() then release(); return finish() end
+            local created, result_path = pcall(os.tmpname)
+            if not created or not result_path then
+                logger.warn("CWNGSync: could not create sleep screen worker result file")
+                release()
                 return finish()
             end
-            local file = io.open(result_path, "rb")
-            local encoded = file and file:read("*a")
-            if file then file:close() end
-            os.remove(result_path)
-            local decoded, packet = pcall(json.decode, encoded)
-            if job.stopped or not decoded or type(packet) ~= "table" then
-                return advance(false, nil, "network_unavailable")
+            local started_worker, worker_pid = pcall(ffiUtil.runInSubProcess, function()
+                -- See cwng_network_worker.lua: a collection here copies the heap.
+                collectgarbage("stop")
+                local success, result, reason, reported = task()
+                local encoded = json.encode({ success = success, result = result, reason = reason, reported = reported })
+                local file = io.open(result_path, "wb")
+                if not file then return end
+                file:write(encoded)
+                file:close()
+            end)
+            local pid = started_worker and tonumber(worker_pid)
+            if not pid or pid <= 0 then
+                os.remove(result_path)
+                logger.warn("CWNGSync: could not start sleep screen worker")
+                release()
+                return finish()
             end
-            advance(packet.success, packet.result, packet.reason, packet.reported)
+            job.pid = pid
+            local started = os.time()
+            local function poll()
+                if not ffiUtil.isSubProcessDone(pid) then
+                    if not current() or os.time() - started >= WORKER_TIMEOUT then
+                        stopWorker(job)
+                    end
+                    UIManager:scheduleIn(WORKER_POLL_INTERVAL, poll)
+                    return
+                end
+                job.pid = nil
+                release()
+                if not current() then
+                    os.remove(result_path)
+                    return finish()
+                end
+                local file = io.open(result_path, "rb")
+                local encoded = file and file:read("*a")
+                if file then file:close() end
+                os.remove(result_path)
+                local decoded, packet = pcall(json.decode, encoded)
+                if job.stopped or not decoded or type(packet) ~= "table" then
+                    return advance(false, nil, "network_unavailable")
+                end
+                advance(packet.success, packet.result, packet.reason, packet.reported)
+            end
+            UIManager:scheduleIn(WORKER_POLL_INTERVAL, poll)
         end
-        UIManager:scheduleIn(WORKER_POLL_INTERVAL, poll)
+        job.cancel_wait = require("cwng_network_worker").whenIdle(launch)
     end
     advance()
 end
