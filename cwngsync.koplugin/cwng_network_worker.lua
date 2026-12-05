@@ -16,14 +16,15 @@
 -- downloads or a library scan, and everything the reader does meanwhile is
 -- held back until the comparison it waits for has an answer.
 --
--- A book download is the one transfer that cannot avoid the collector: every
--- chunk it receives is new garbage. In a fork that collection copies the
--- whole inherited heap, so a download there can cost as much memory as
--- KOReader itself. Where KOReader's own ./luajit can be started (Kindle, Kobo,
--- PocketBook, desktop), a download instead runs in a fresh process that
--- inherits nothing: the fork is replaced by exec() before it touches a page.
--- Elsewhere (Android has no such binary), or once a fresh process has failed
--- to start, downloads run in a fork as before.
+-- Two jobs cannot work that way: a book download, whose every received chunk
+-- is new garbage, and the library scan, whose folder walk makes thousands of
+-- small allocations. In a fork each of those copies a page of the inherited
+-- heap, so either can cost as much memory as KOReader itself. Where KOReader's
+-- own ./luajit can be started (Kindle, Kobo, PocketBook, desktop), they run
+-- instead in a fresh process that inherits nothing: the fork is replaced by
+-- exec() before it touches a page (cwng_child.lua). Elsewhere (Android has no
+-- such binary), or once a fresh process has failed to start, they run in a
+-- fork as before.
 local UI = require("ui/uimanager")
 local ffiutil = require("ffi/util")
 local buffer = require("string.buffer")
@@ -136,9 +137,11 @@ function Worker.freshRoot()
     return fresh_root or nil
 end
 
--- Replace the forked child with ./luajit running `fresh.script`. Its stdin
--- is the pipe the parent writes `fresh.input` to; its stdout is the reply file.
-local function execFresh(root, fresh, reply, output_fd, input_fd, cwd)
+local CHILD_SCRIPT = (debug.getinfo(1, "S").source:match("^@(.*/)") or "./") .. "cwng_child.lua"
+
+-- Replace the forked child with ./luajit running cwng_child.lua. Its stdin is
+-- the pipe the parent writes the job to; its stdout is the reply file.
+local function execFresh(root, reply, output_fd, input_fd, cwd)
     local ffi = require("ffi")
     local C = ffi.C
     require("ffi/posix_h")
@@ -146,7 +149,7 @@ local function execFresh(root, fresh, reply, output_fd, input_fd, cwd)
     pcall(ffi.cdef, "int chdir(const char *);")
     if C.chdir(root) ~= 0 then C._exit(127) end
     local luajit = root .. "/luajit"
-    local script = fresh.script
+    local script = CHILD_SCRIPT
     if script:sub(1, 1) ~= "/" then script = (cwd or root) .. "/" .. script end
     -- The reply goes to the file; this pipe back to the parent is unused.
     C.close(output_fd)
@@ -170,7 +173,7 @@ local function spawn(task, fresh)
     if root then
         started_worker, worker_pid, output_fd, input_fd = pcall(ffiutil.runInSubProcess,
             function(_, child_write_fd, child_read_fd)
-                execFresh(root, fresh, reply, child_write_fd, child_read_fd, cwd)
+                execFresh(root, reply, child_write_fd, child_read_fd, cwd)
             end, "bidi")
     else
         started_worker, worker_pid = pcall(ffiutil.runInSubProcess, function()
@@ -193,7 +196,7 @@ local function spawn(task, fresh)
         -- Written and closed before anything else can fork, so no other
         -- child inherits this end and holds the request open. A request is
         -- far smaller than a pipe buffer, so this does not block.
-        ffiutil.writeToFD(input_fd, fresh.input, true)
+        ffiutil.writeToFD(input_fd, buffer.encode(fresh), true)
     end
     return pid, reply, nil, root and true or false
 end
@@ -237,8 +240,9 @@ end
 
 -- deadline: seconds the child may run before it is killed.
 -- urgent: a small, time-sensitive request that may use the spare slot.
--- fresh: optional { script = path, input = string }: run the script in a
--- fresh LuaJIT process where one can be started, else `task` in a fork.
+-- fresh: optional { job = name, spec = table }: run that job of cwng_child.lua
+-- in a fresh LuaJIT process where one can be started, else `task` in a fork.
+-- Both must return the same values.
 function Worker.await(task, deadline, urgent, fresh)
     local co = assert(coroutine.running(), "CWNG network request outside continuation")
     deadline = deadline or DEFAULT_DEADLINE
@@ -262,7 +266,7 @@ function Worker.await(task, deadline, urgent, fresh)
     if not ok and was_fresh and silent then
         -- The fresh process could not set itself up (or exec failed): use
         -- forks from now on, and run this request in one.
-        logger.warn("CWNG fresh download process failed to start; using a fork")
+        logger.warn("CWNG fresh worker process failed to start; using a fork")
         fresh_root = false
         pid, reply, failure = spawn(task, nil)
         if not pid then stop(failure) end

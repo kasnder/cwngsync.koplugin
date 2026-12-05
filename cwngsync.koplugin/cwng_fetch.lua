@@ -1,7 +1,7 @@
 -- Stream one HTTP GET into a file.
 --
 -- This runs in a network worker, which is either a fork of KOReader or a
--- fresh LuaJIT process (cwng_fetch_child.lua). It therefore uses nothing from
+-- fresh LuaJIT process (cwng_child.lua). It therefore uses nothing from
 -- KOReader's frontend: timeouts are set by whichever side starts it.
 --
 -- spec: url, headers, path (the file to write).
