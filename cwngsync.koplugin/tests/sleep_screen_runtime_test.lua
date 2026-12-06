@@ -126,7 +126,19 @@ local function finishWorkers()
         runScheduled()
     end
 end
-install("cwng_network_worker", { start = function(fn) return function(...) assert(coroutine.resume(coroutine.create(fn), ...)) end end, await = function(fn) return fn() end })
+-- Keep this test's controllable transport callbacks. A separate worker test
+-- uses real subprocesses.
+local actual_worker
+install("cwng_network_worker", {
+    whenIdle = function(fn)
+        actual_worker = actual_worker or assert(loadfile("../cwng_network_worker.lua"))()
+        return actual_worker.whenIdle(fn)
+    end,
+    start = function(fn)
+        return function(...) assert(coroutine.resume(coroutine.create(fn), ...)) end
+    end,
+    await = function(fn) return fn() end,
+})
 install("device", {
     model = "Kindle Paperwhite", home_dir = root,
     isKindle = function() return true end,
@@ -146,6 +158,7 @@ install("ui/uimanager", {
     scheduleIn = function(_, _, fn) scheduled[fn] = true end,
     unschedule = function(_, fn) if fn then scheduled[fn] = nil end end,
     setInputTimeout = function() end,
+    preventStandby = function() end, allowStandby = function() end,
     show = function() end,
 })
 install("logger", { info = function() end, warn = function() end, dbg = function() end })
@@ -340,6 +353,7 @@ local function testSleepScreen()
     desired.etag = '"manifest-manual"'
     asset_by_revision[desired.revision] = first_image
     plugin:syncEverythingNow()
+    finishWorkers()
     assertEqual(calls.authorize, 2, "manual Sync now authorizes immediately despite a recent automatic check")
     assertEqual(calls["PUT /syncs/sleep-screen/device"], 2, "manual Sync now reports capabilities immediately")
     assertEqual(calls["GET /syncs/sleep-screen"], 4, "manual Sync now checks the manifest immediately")
@@ -374,7 +388,11 @@ end
 
 local function testCachedReconnect()
     plugin:syncEverythingNow()
-    assertEqual(calls["GET " .. desired.download_path], 1, "manual sync initially retrieves the image")
+    runScheduled()
+    assertEqual(calls["GET " .. desired.download_path], nil, "Sync now keeps the transfer off the UI thread")
+    finishWorkers()
+    assertEqual(worker_calls["GET " .. desired.download_path], 1, "manual sync initially retrieves the image")
+    assertEqual(worker_calls["PUT /syncs/sleep-screen/device"], 1, "a manual sync always reports capabilities")
     calls, worker_calls = {}, {}
     settings.data = copy(settings.durable)
     package.loaded["main"] = nil
@@ -561,7 +579,52 @@ local function testCancelledWorker()
     assertEqual(calls["GET /syncs/sleep-screen"], 1, "wake can start a new worker immediately")
 end
 
+local function childCount()
+    local count = 0
+    for _ in pairs(workers) do count = count + 1 end
+    return count
+end
+
+local function testReconnectDuringDownload()
+    actual_worker = actual_worker or assert(loadfile("../cwng_network_worker.lua"))()
+    local downloads = 0
+    for _ = 1, 2 do
+        actual_worker.start(function()
+            actual_worker.await(function() return true end)
+            downloads = downloads + 1
+        end)()
+    end
+    assertEqual(childCount(), 2, "both transfer slots occupied")
+    plugin:onNetworkConnected()
+    runScheduled()
+    assertEqual(childCount(), 2, "reconnect must not fork a third child")
+    assertEqual(calls["GET /syncs/sleep-screen"], nil, "sleep screen waits for downloads")
+    finishWorkers()
+    assertEqual(downloads, 2, "ordinary downloads completed")
+    assertEqual(calls["GET /syncs/sleep-screen"], 1, "deferred sleep-screen sync completed")
+end
+
+local function testDownloadDuringSleepScreen()
+    plugin:onNetworkConnected()
+    runScheduled()
+    assertEqual(childCount(), 1, "sleep screen started first")
+    local completed = 0
+    for _ = 1, 2 do
+        actual_worker.start(function()
+            actual_worker.await(function() return true end)
+            completed = completed + 1
+        end)()
+    end
+    assertEqual(childCount(), 2, "sleep screen occupies a real transfer slot")
+    plugin:onSuspend()
+    assertEqual(childCount(), 2, "cancellation holds the slot until the child exits")
+    finishWorkers()
+    assertEqual(completed, 2, "both downloads finish after cancellation")
+end
+
 local cases = {
+    overlap = testReconnectDuringDownload,
+    cancel_overlap = testDownloadDuringSleepScreen,
     wake = testSleepScreen,
     cache = testCachedReconnect,
     worker_cancel = testCancelledWorker,
@@ -569,7 +632,7 @@ local cases = {
     disconnect = function() testQueueOnExit("onNetworkDisconnecting") end,
 }
 local passed, failure = xpcall(function()
-    for _, name in ipairs(arg[1] and { arg[1] } or { "cache", "wake", "worker_cancel", "suspend", "disconnect" }) do
+    for _, name in ipairs(arg[1] and { arg[1] } or { "overlap", "cancel_overlap", "cache", "wake", "worker_cancel", "suspend", "disconnect" }) do
         calls, worker_calls = {}, {}
         settings.data, settings.durable = copy(originals), copy(originals)
         desired = copy(initial_manifest)
