@@ -1,3 +1,4 @@
+local Worker = require("cwng_network_worker")
 --[[
 Runtime half of the CWNG library folder. library.lua decides what the folder
 must hold; this file talks to the server and the disk, and is mixed into the
@@ -902,13 +903,13 @@ function Runtime:applyLibraryManifest(books, revision, token, opts, done, shelve
     end
     -- As with the list's callback: an error in a step ends the sync rather
     -- than leaving it marked as running for good.
-    step = function()
+    step = Worker.start(function()
         local ran, err = pcall(stepOnce)
         if not ran then
             logger.warn("CWNGSync: library sync failed", err)
             done(false, _("something went wrong while updating the library"))
         end
-    end
+    end)
     step()
 end
 
@@ -1143,6 +1144,14 @@ function Runtime:noteDelivered(installed)
     end
 end
 
+-- Library books being downloaded because the reader opened them, by path.
+local downloading = {}
+
+local function readerInstance()
+    local ReaderUI = package.loaded["apps/reader/readerui"]
+    return ReaderUI and ReaderUI.instance
+end
+
 local function manifestTitle(state, book_id, path)
     for _, entry in ipairs(state.manifest or {}) do
         if entry.book_id == book_id and type(entry.title) == "string" then return entry.title end
@@ -1163,13 +1172,24 @@ function Runtime:openLibraryPlaceholder(file, open_real)
         return false
     end
     local title = manifestTitle(state, book_id, file)
-    NetworkMgr:runWhenConnected(function()
+    -- The download runs in the background, so the cover can be tapped again
+    -- while it does: that tap is the same request, not a second download.
+    if downloading[file] then return true end
+    NetworkMgr:runWhenConnected(Worker.start(function()
+        if downloading[file] then return end
+        downloading[file] = true
+        local reader_before = readerInstance()
         local message = InfoMessage:new{ text = T(_("Downloading %1…"), title) }
         UIManager:show(message)
         UIManager:forceRePaint()
-        local ok, reason = self:downloadLibraryBook(book_id, file, title)
+        local done, ok, reason = pcall(self.downloadLibraryBook, self, book_id, file, title)
+        downloading[file] = nil
+        if not done then ok, reason = false, reason end
         UIManager:close(message)
-        if ok then
+        if ok and readerInstance() ~= reader_before then
+            -- The reader opened another book meanwhile; do not take it away.
+            UIManager:show(InfoMessage:new{ text = T(_("%1 is downloaded."), title), timeout = 3 })
+        elseif ok then
             open_real(file)
             -- With auto sync on, opening the book reports the inventory already.
             if not self.settings.auto_sync then
@@ -1181,7 +1201,7 @@ function Runtime:openLibraryPlaceholder(file, open_real)
                     title, require("CWNGSyncClient").plainReason(reason)),
             })
         end
-    end)
+    end))
     return true
 end
 
@@ -1242,13 +1262,19 @@ function Runtime:rescueOpenedPlaceholder()
     local ui = self.ui
     UIManager:nextTick(function()
         ui:onClose()
-        NetworkMgr:runWhenConnected(function()
+        NetworkMgr:runWhenConnected(Worker.start(function()
+            if downloading[file] then return end
+            downloading[file] = true
             local message = InfoMessage:new{ text = T(_("Downloading %1…"), title) }
             UIManager:show(message)
             UIManager:forceRePaint()
-            local ok, reason = self:downloadLibraryBook(book_id, file, title)
+            local done, ok, reason = pcall(self.downloadLibraryBook, self, book_id, file, title)
+            downloading[file] = nil
+            if not done then ok, reason = false, reason end
             UIManager:close(message)
-            if ok then
+            if ok and readerInstance() then
+                UIManager:show(InfoMessage:new{ text = T(_("%1 is downloaded."), title), timeout = 3 })
+            elseif ok then
                 local ReaderUI = require("apps/reader/readerui")
                 local original = ReaderUI._cwngsync_original_showReader or ReaderUI.showReader
                 original(ReaderUI, file)
@@ -1257,7 +1283,7 @@ function Runtime:rescueOpenedPlaceholder()
                     text = T(_("Could not download %1.\n\n%2"), title, require("CWNGSyncClient").plainReason(reason)),
                 })
             end
-        end)
+        end))
     end)
     return true
 end

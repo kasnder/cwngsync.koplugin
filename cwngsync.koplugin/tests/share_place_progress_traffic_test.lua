@@ -1,3 +1,4 @@
+dofile("fixtures/inline_worker.lua")
 -- Exercise every progress caller, including an offline report delivered later.
 package.path = '../?.lua;./?.lua;' .. package.path
 package.loaded['device'] = { model = 'Kindle' }

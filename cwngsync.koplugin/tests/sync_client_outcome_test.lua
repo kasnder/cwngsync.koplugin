@@ -1,3 +1,4 @@
+dofile("fixtures/inline_worker.lua")
 package.path = table.concat({
     "./?.lua",
     "../?.lua",
@@ -208,13 +209,43 @@ local function testTheLibraryListWaitsAsLongAsItIsTold()
     socketutil.set_timeout = original
 end
 
+local function testAnInterruptedWorkerClearsThePartialDownload()
+    local worker = require("cwng_network_worker")
+    local original_await = worker.await
+    local path = os.tmpname()
+    worker.await = function()
+        local partial = assert(io.open(path, "wb"))
+        partial:write("partial book")
+        partial:close()
+        error("worker timed out")
+    end
+    local ok, _, _, reason = CWNGSyncClient.download_file({ service_url = "https://books" },
+        "reader", "secret", "Kindle", "device", "/book", path, { 1, 1 })
+    worker.await = original_await
+    local leftover = io.open(path, "rb")
+    if leftover then leftover:close(); os.remove(path) end
+    assertEqual(ok, false, "the incomplete download fails")
+    assertTruthy(reason, "the caller receives a failure reason")
+    assertEqual(leftover, nil, "the interrupted worker leaves no partial book")
+end
+
 testDescribeFailureNamesEveryShape()
 testADownloadSaysWhetherTheServerAnswered()
+testAnInterruptedWorkerClearsThePartialDownload()
 testNoSyncFailureIsWrittenAtDbg()
 testRaisedCallReportsAReasonAndWarns()
 testNon200ReportsItsStatus()
 testSuccessCarriesNoReason()
 testFailuresReadAsPlainWordsOnScreen()
 testTheLibraryListWaitsAsLongAsItIsTold()
+
+-- delivery.lua has no KOReader dependencies and compares this text itself.
+do
+    local f = assert(io.open("../delivery.lua"))
+    local source = f:read("*a")
+    f:close()
+    assert(source:find('reason ~= "' .. CWNGSyncClient.DOWNLOAD_IN_PROGRESS .. '"', 1, true),
+        "delivery.lua must leave an in-progress download's file alone")
+end
 
 print("sync_client outcome-reporting tests passed")

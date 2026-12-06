@@ -1,4 +1,5 @@
-local UIManager = require("ui/uimanager")
+local Worker = require("cwng_network_worker")
+local Fetch = require("cwng_fetch")
 local logger = require("logger")
 local socketutil = require("socketutil")
 local _ = require("cwng_l10n")
@@ -183,32 +184,7 @@ function CWNGSyncClient:init()
         if args.device_id then req.headers["X-CWNG-Device-ID"] = args.device_id end
         if args.device then req.headers["X-CWNG-Device-Name"] = args.device end
     end
-    package.loaded["Spore.Middleware.AsyncHTTP"] = {}
-    require("Spore.Middleware.AsyncHTTP").call = function(args, req)
-        -- disable async http if Turbo looper is missing
-        if not UIManager.looper then return end
-        req:finalize()
-        local result
-        require("httpclient"):new():request({
-            url = req.url,
-            method = req.method,
-            body = req.env.spore.payload,
-            on_headers = function(headers)
-                for header, value in pairs(req.headers) do
-                    if type(header) == "string" then
-                        headers:add(header, value)
-                    end
-                end
-            end,
-        }, function(res)
-            result = res
-            -- Turbo HTTP client uses code instead of status
-            -- change to status so that Spore can understand
-            result.status = res.code
-            coroutine.resume(args.thread)
-        end)
-        return coroutine.create(function() coroutine.yield(result) end)
-    end
+
 end
 
 function CWNGSyncClient:authorize(username, password)
@@ -235,21 +211,42 @@ function CWNGSyncClient:authorize(username, password)
 end
 
 local function performRequest(self, operation, timeouts, callback, label, inline)
-    socketutil:set_timeout(timeouts[1], timeouts[2])
-    if inline then
-        -- Suspend and Wi-Fi teardown need the reply before the event returns.
-        local ok, res = pcall(operation)
+    local function request()
+        socketutil:set_timeout(timeouts[1], timeouts[2])
+        local ok, response = pcall(operation)
         socketutil:reset_timeout()
-        return finish(callback, ok, res, label)
+        if not ok then return { failure = describeFailure(response) } end
+        return { status = response.status, body = response.body }
     end
-    local co = coroutine.create(function()
-        local ok, res = pcall(operation)
-        finish(callback, ok, res, label)
-    end)
-    self.client:enable("AsyncHTTP", { thread = co })
-    coroutine.resume(co)
-    if UIManager.looper then UIManager:setInputTimeout() end
-    socketutil:reset_timeout()
+    local function complete(ok, response)
+        if ok and response.failure then finish(callback, false, response.failure, label)
+        else finish(callback, ok, response, label) end
+    end
+    if inline then return complete(pcall(request)) end
+    -- Positions may use the worker's spare slot: they must not wait behind a
+    -- book download (cwng_network_worker.lua).
+    local urgent = timeouts == PROGRESS_TIMEOUTS
+    -- A little longer than the socket's own limits, which are tried first.
+    Worker.start(function()
+        complete(pcall(Worker.await, request, timeouts[1] + timeouts[2] + 30, urgent))
+    end)()
+end
+
+-- A forked worker runs with the garbage collector stopped
+-- (cwng_network_worker.lua). Each received chunk of a book is a new string, so
+-- a large download would otherwise hold the whole book in memory as garbage.
+-- Past a modest budget the collector is switched back on: one cycle, paid once
+-- per download. A download in a fresh process needs none of this.
+local GARBAGE_BUDGET_KB = 16 * 1024
+local function boundedGarbage(sink)
+    local budget = collectgarbage("count") + GARBAGE_BUDGET_KB
+    return function(chunk, err)
+        if budget and collectgarbage("count") > budget then
+            budget = nil
+            collectgarbage("restart")
+        end
+        return sink(chunk, err)
+    end
 end
 
 function CWNGSyncClient:update_progress(
@@ -321,23 +318,15 @@ function CWNGSyncClient:report_inventory(
         username = username,
         password = password,
     })
-    socketutil:set_timeout(INVENTORY_TIMEOUTS[1], INVENTORY_TIMEOUTS[2])
-    local co = coroutine.create(function()
-        local ok, res = pcall(function()
-            return self.client:report_inventory({
-                device = device,
-                device_id = device_id,
-                inventory = inventory,
-                free_space = free_space,
-                total_space = total_space,
-            })
-        end)
-        finish(callback, ok, res, "CWNGSyncClient:report_inventory")
-    end)
-    self.client:enable("AsyncHTTP", {thread = co})
-    coroutine.resume(co)
-    if UIManager.looper then UIManager:setInputTimeout() end
-    socketutil:reset_timeout()
+    performRequest(self, function()
+        return self.client:report_inventory({
+            device = device,
+            device_id = device_id,
+            inventory = inventory,
+            free_space = free_space,
+            total_space = total_space,
+        })
+    end, INVENTORY_TIMEOUTS, callback, "CWNGSyncClient:report_inventory")
 end
 
 function CWNGSyncClient:claim_delivery(
@@ -349,22 +338,14 @@ function CWNGSyncClient:claim_delivery(
         username = username,
         password = password,
     })
-    socketutil:set_timeout(INVENTORY_TIMEOUTS[1], INVENTORY_TIMEOUTS[2])
-    local co = coroutine.create(function()
-        local ok, res = pcall(function()
-            return self.client:claim_delivery({
-                device = device,
-                device_id = device_id,
-                free_space = free_space,
-                total_space = total_space,
-            })
-        end)
-        finish(callback, ok, res, "CWNGSyncClient:claim_delivery")
-    end)
-    self.client:enable("AsyncHTTP", {thread = co})
-    coroutine.resume(co)
-    if UIManager.looper then UIManager:setInputTimeout() end
-    socketutil:reset_timeout()
+    performRequest(self, function()
+        return self.client:claim_delivery({
+            device = device,
+            device_id = device_id,
+            free_space = free_space,
+            total_space = total_space,
+        })
+    end, INVENTORY_TIMEOUTS, callback, "CWNGSyncClient:claim_delivery")
 end
 
 local function jsonRequest(self, operation, username, password, callback, label, device, device_id, inline)
@@ -449,26 +430,18 @@ function CWNGSyncClient:complete_delivery(
         username = username,
         password = password,
     })
-    socketutil:set_timeout(INVENTORY_TIMEOUTS[1], INVENTORY_TIMEOUTS[2])
-    local co = coroutine.create(function()
-        local ok, res = pcall(function()
-            return self.client:complete_delivery({
-                device = device,
-                device_id = device_id,
-                delivery_id = delivery_id,
-                claim_token = claim_token,
-                lpath = lpath,
-                checksum = checksum,
-                size = size,
-                mtime = mtime,
-            })
-        end)
-        finish(callback, ok, res, "CWNGSyncClient:complete_delivery")
-    end)
-    self.client:enable("AsyncHTTP", {thread = co})
-    coroutine.resume(co)
-    if UIManager.looper then UIManager:setInputTimeout() end
-    socketutil:reset_timeout()
+    performRequest(self, function()
+        return self.client:complete_delivery({
+            device = device,
+            device_id = device_id,
+            delivery_id = delivery_id,
+            claim_token = claim_token,
+            lpath = lpath,
+            checksum = checksum,
+            size = size,
+            mtime = mtime,
+        })
+    end, INVENTORY_TIMEOUTS, callback, "CWNGSyncClient:complete_delivery")
 end
 
 local function responseHeader(headers, wanted)
@@ -481,60 +454,79 @@ local function responseHeader(headers, wanted)
     end
 end
 
--- Book bytes intentionally use LuaSocket's file sink instead of Spore's JSON
--- middleware: the latter buffers the complete body in memory. Claim and
--- completion still travel through Spore and its double-declared wire contract.
-function CWNGSyncClient:download_delivery(
-        username, password, device, device_id, delivery, local_path)
-    -- Load the byte-stream stack only on the delivery path. KOReader ships
-    -- these modules; the plugin's pure host-Lua contract tests deliberately
-    -- stub only the JSON/Spore path and must remain runnable without LuaSocket.
-    local http = require("socket.http")
-    local ltn12 = require("ltn12")
+-- Another download is writing this file. The caller must leave it alone:
+-- removing it would break that download (delivery.lua compares this text).
+CWNGSyncClient.DOWNLOAD_IN_PROGRESS = "download already in progress"
+
+-- A whole book over slow Wi-Fi; the socket's own limits normally end it first.
+local DOWNLOAD_DEADLINE = 15 * 60
+local inflight_files = {}
+
+-- Fetch url_path into local_path in a network worker: a fresh LuaJIT process
+-- where KOReader's can be started, otherwise a fork (cwng_network_worker.lua).
+-- The request, credentials included, reaches a fresh process on its stdin.
+local function download(self, username, password, device, device_id, url_path, local_path, timeouts, extra)
+    if inflight_files[local_path] then return false, nil, nil, CWNGSyncClient.DOWNLOAD_IN_PROGRESS end
     local mime = require("mime")
-    local socket = require("socket")
-    if type(delivery) ~= "table" or type(delivery.download_path) ~= "string"
-            or type(delivery.claim_token) ~= "string" then
-        return false, nil, nil, "invalid delivery response"
-    end
-    local handle, open_error = io.open(local_path, "wb")
-    if not handle then
-        return false, nil, nil, open_error or "could not open temporary file"
-    end
-
-    socketutil:set_timeout(socketutil.FILE_BLOCK_TIMEOUT, socketutil.FILE_TOTAL_TIMEOUT)
     local credentials = mime.b64(username .. ":" .. password):gsub("%s", "")
-    local ok, code, headers, status = pcall(function()
-        return socket.skip(1, http.request {
-            url = self.service_url .. delivery.download_path,
-            method = "GET",
-            headers = {
-                ["Accept-Encoding"] = "identity",
-                ["Authorization"] = "Basic " .. credentials,
-                ["X-CWNG-Device-ID"] = device_id,
-                ["X-CWNG-Device-Name"] = device,
-                ["X-CWNG-Claim-Token"] = delivery.claim_token,
-            },
-            sink = ltn12.sink.file(handle),
-        })
-    end)
-    -- LuaSocket normally closes this through the sink's end-of-stream call.
-    -- A transport exception can bypass that callback, so close defensively.
-    pcall(handle.close, handle)
-    socketutil:reset_timeout()
-
-    if not ok then
+    local headers = {
+        ["Accept-Encoding"] = "identity",
+        ["Authorization"] = "Basic " .. credentials,
+        ["X-CWNG-Device-ID"] = device_id,
+        ["X-CWNG-Device-Name"] = device,
+    }
+    for name, value in pairs(extra or {}) do headers[name] = value end
+    local spec = {
+        url = self.service_url .. url_path,
+        path = local_path,
+        headers = headers,
+        block = timeouts[1],
+        total = timeouts[2],
+        user_agent = require("socket.http").USERAGENT,
+    }
+    local function inFork()
+        socketutil:set_timeout(spec.block, spec.total)
+        local fetched, code, response_headers, status = Fetch.toFile(spec, boundedGarbage)
+        socketutil:reset_timeout()
+        return fetched, code, response_headers, status
+    end
+    inflight_files[local_path] = true
+    local ran, fetched, code, response_headers, status = pcall(Worker.await, inFork, DOWNLOAD_DEADLINE, false,
+        { job = "fetch", spec = spec })
+    inflight_files[local_path] = nil
+    if not ran then
+        logger.warn("CWNGSyncClient: background download failed:", fetched)
+        os.remove(local_path)
+        return false, nil, nil, "background download failed"
+    end
+    if not fetched then
         os.remove(local_path)
         return false, nil, nil, describeFailure(code)
     end
     if code ~= 200 then
         os.remove(local_path)
-        return false, nil, nil, status or ("HTTP " .. tostring(code))
+        return false, nil, nil, status or ("HTTP " .. tostring(code)), tonumber(code)
     end
     return true,
-        tonumber(responseHeader(headers, "content-length")),
-        responseHeader(headers, "x-cwng-checksum"),
+        tonumber(responseHeader(response_headers, "content-length")),
+        responseHeader(response_headers, "x-cwng-checksum"),
         nil
+end
+
+-- Book bytes intentionally use LuaSocket's file sink instead of Spore's JSON
+-- middleware: the latter buffers the complete body in memory. Claim and
+-- completion still travel through Spore and its double-declared wire contract.
+function CWNGSyncClient:download_delivery(
+        username, password, device, device_id, delivery, local_path)
+    if type(delivery) ~= "table" or type(delivery.download_path) ~= "string"
+            or type(delivery.claim_token) ~= "string" then
+        return false, nil, nil, "invalid delivery response"
+    end
+    local ok, length, checksum, reason = download(self, username, password, device, device_id,
+        delivery.download_path, local_path,
+        { socketutil.FILE_BLOCK_TIMEOUT, socketutil.FILE_TOTAL_TIMEOUT },
+        { ["X-CWNG-Claim-Token"] = delivery.claim_token })
+    return ok, length, checksum, reason
 end
 
 -- The library manifest: which books this device should show, one page at a
@@ -550,23 +542,15 @@ function CWNGSyncClient:get_library(
     self.client:enable("GinClient")
     self.client:enable("CWNGSyncAuth", { username = username, password = password })
     self.client:enable("CWNGDeviceHeaders", { device = device, device_id = device_id })
-    socketutil:set_timeout(timeouts[1], timeouts[2])
-    local co = coroutine.create(function()
-        local ok, res = pcall(function()
-            return self.client:get_library({
-                device = device,
-                device_id = device_id,
-                cursor = cursor,
-                limit = limit,
-                if_revision = if_revision,
-            })
-        end)
-        finish(callback, ok, res, "CWNGSyncClient:get_library")
-    end)
-    self.client:enable("AsyncHTTP", { thread = co })
-    coroutine.resume(co)
-    if UIManager.looper then UIManager:setInputTimeout() end
-    socketutil:reset_timeout()
+    performRequest(self, function()
+        return self.client:get_library({
+            device = device,
+            device_id = device_id,
+            cursor = cursor,
+            limit = limit,
+            if_revision = if_revision,
+        })
+    end, timeouts, callback, "CWNGSyncClient:get_library")
 end
 
 function CWNGSyncClient:update_read_status(
@@ -588,15 +572,7 @@ local function publicJsonRequest(self, operation, callback, label)
     self.client:reset_middlewares()
     self.client:enable("Format.JSON")
     self.client:enable("GinClient")
-    socketutil:set_timeout(AUTH_TIMEOUTS[1], AUTH_TIMEOUTS[2])
-    local co = coroutine.create(function()
-        local ok, res = pcall(operation)
-        finish(callback, ok, res, label)
-    end)
-    self.client:enable("AsyncHTTP", { thread = co })
-    coroutine.resume(co)
-    if UIManager.looper then UIManager:setInputTimeout() end
-    socketutil:reset_timeout()
+    performRequest(self, operation, AUTH_TIMEOUTS, callback, label)
 end
 
 function CWNGSyncClient:pair_start(device, device_id, callback)
@@ -612,53 +588,15 @@ function CWNGSyncClient:pair_poll(device_code, callback)
 end
 
 -- Stream one library file (a placeholder or the real book) to `local_path`.
--- Synchronous on purpose: callers either run it between UI ticks one file at a
--- time, or while the reader is waiting for the book it just tapped. Returns
--- ok, content_length, checksum, reason, and the HTTP status when the server
--- answered with an error.
+-- Runs in a network worker (see download). Returns ok, content_length,
+-- checksum, reason, and the HTTP status when the server answered with an error.
 function CWNGSyncClient:download_file(
         username, password, device, device_id, url_path, local_path, timeouts)
-    local http = require("socket.http")
-    local ltn12 = require("ltn12")
-    local mime = require("mime")
-    local socket = require("socket")
     if type(url_path) ~= "string" or url_path:sub(1, 1) ~= "/" then
         return false, nil, nil, "invalid download path"
     end
-    local handle, open_error = io.open(local_path, "wb")
-    if not handle then
-        return false, nil, nil, open_error or "could not open temporary file"
-    end
-    timeouts = timeouts or { socketutil.FILE_BLOCK_TIMEOUT, socketutil.FILE_TOTAL_TIMEOUT }
-    socketutil:set_timeout(timeouts[1], timeouts[2])
-    local credentials = mime.b64(username .. ":" .. password):gsub("%s", "")
-    local ok, code, headers, status = pcall(function()
-        return socket.skip(1, http.request {
-            url = self.service_url .. url_path,
-            method = "GET",
-            headers = {
-                ["Accept-Encoding"] = "identity",
-                ["Authorization"] = "Basic " .. credentials,
-                ["X-CWNG-Device-ID"] = device_id,
-                ["X-CWNG-Device-Name"] = device,
-            },
-            sink = ltn12.sink.file(handle),
-        })
-    end)
-    pcall(handle.close, handle)
-    socketutil:reset_timeout()
-    if not ok then
-        os.remove(local_path)
-        return false, nil, nil, describeFailure(code)
-    end
-    if code ~= 200 then
-        os.remove(local_path)
-        return false, nil, nil, status or ("HTTP " .. tostring(code)), tonumber(code)
-    end
-    return true,
-        tonumber(responseHeader(headers, "content-length")),
-        responseHeader(headers, "x-cwng-checksum"),
-        nil
+    return download(self, username, password, device, device_id, url_path, local_path,
+        timeouts or { socketutil.FILE_BLOCK_TIMEOUT, socketutil.FILE_TOTAL_TIMEOUT })
 end
 
 -- Sleep screens use a conditional, same-server transport. Redirects are
@@ -765,19 +703,11 @@ function CWNGSyncClient:pull_annotations(username, password, document, device, d
         password = password,
     })
     self.client:enable("CWNGDeviceHeaders", { device = device, device_id = device_id })
-    socketutil:set_timeout(ANNOTATION_TIMEOUTS[1], ANNOTATION_TIMEOUTS[2])
-    local co = coroutine.create(function()
-        local ok, res = pcall(function()
-            return self.client:pull_annotations({
-                document = document,
-            })
-        end)
-        finish(callback, ok, res, "CWNGSyncClient:pull_annotations")
-    end)
-    self.client:enable("AsyncHTTP", {thread = co})
-    coroutine.resume(co)
-    if UIManager.looper then UIManager:setInputTimeout() end
-    socketutil:reset_timeout()
+    performRequest(self, function()
+        return self.client:pull_annotations({
+            document = document,
+        })
+    end, ANNOTATION_TIMEOUTS, callback, "CWNGSyncClient:pull_annotations")
 end
 
 -- Phase 2: push annotations for a document (device -> server).
@@ -811,24 +741,16 @@ function CWNGSyncClient:push_annotations(username, password, document, annotatio
         username = username,
         password = password,
     })
-    socketutil:set_timeout(ANNOTATION_TIMEOUTS[1], ANNOTATION_TIMEOUTS[2])
-    local co = coroutine.create(function()
-        local ok, res = pcall(function()
-            return self.client:push_annotations({
-                document = document,
-                annotations = annotations,
-                deleted = (deleted and #deleted > 0) and deleted or nil,
-                delete_source = (deleted and #deleted > 0) and "koreader" or nil,
-                device = device,
-                device_id = device_id,
-            })
-        end)
-        finish(callback, ok, res, "CWNGSyncClient:push_annotations")
-    end)
-    self.client:enable("AsyncHTTP", {thread = co})
-    coroutine.resume(co)
-    if UIManager.looper then UIManager:setInputTimeout() end
-    socketutil:reset_timeout()
+    performRequest(self, function()
+        return self.client:push_annotations({
+            document = document,
+            annotations = annotations,
+            deleted = (deleted and #deleted > 0) and deleted or nil,
+            delete_source = (deleted and #deleted > 0) and "koreader" or nil,
+            device = device,
+            device_id = device_id,
+        })
+    end, ANNOTATION_TIMEOUTS, callback, "CWNGSyncClient:push_annotations")
 end
 
 return CWNGSyncClient
