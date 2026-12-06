@@ -78,6 +78,7 @@ for _, method in ipairs({'getProgress','pullLibraryProgress','updateProgress'}) 
         local args
         local client={get_progress=function(_,...) args={...} end,update_progress=function(_,...) args={...} end}
         local plugin={settings={username='reader',password='secret',server='https://cwng.invalid'},
+            ui={document={},getCurrentPage=function() return 1 end},afterActiveFlush=function() return false end, accountOwner=function() return 'owner' end,
             device_id='raw',path='..',pull_timestamp=0,push_timestamp=0,
             hasCurrentDocument=function() return true end,
             getCurrentDocumentFile=function() return '/books/b.epub' end,
@@ -86,7 +87,7 @@ for _, method in ipairs({'getProgress','pullLibraryProgress','updateProgress'}) 
             getLastProgress=function() return 'page' end,getLastPercent=function() return .4 end,
         }
         local params = method=='pullLibraryProgress' and 'ensure_networking' or
-            method=='getProgress' and 'ensure_networking, interactive' or 'ensure_networking, interactive, on_suspend'
+            method=='getProgress' and 'ensure_networking, interactive' or 'ensure_networking, interactive'
         mainMethod(method,params,client)(plugin,false,true,false)
         assert(args,'caller made no progress request')
         local offset=method=='updateProgress' and 2 or 0
