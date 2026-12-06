@@ -78,7 +78,11 @@ function Delivery.install(delivery, root, opts)
 
     local downloaded, content_length, response_checksum, reason = opts.download(temp_path)
     if not downloaded then
-        opts.remove(temp_path)
+        -- The same temporary file is another download's (a library cover
+        -- being fetched for this book): it is not ours to remove. The text
+        -- is CWNGSyncClient.DOWNLOAD_IN_PROGRESS; this module stays free of
+        -- KOReader dependencies.
+        if reason ~= "download already in progress" then opts.remove(temp_path) end
         return nil, reason or "download failed"
     end
     local attributes = opts.attributes(temp_path)

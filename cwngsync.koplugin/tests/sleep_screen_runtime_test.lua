@@ -126,6 +126,7 @@ local function finishWorkers()
         runScheduled()
     end
 end
+install("cwng_network_worker", { start = function(fn) return function(...) assert(coroutine.resume(coroutine.create(fn), ...)) end end, await = function(fn) return fn() end })
 install("device", {
     model = "Kindle Paperwhite", home_dir = root,
     isKindle = function() return true end,
