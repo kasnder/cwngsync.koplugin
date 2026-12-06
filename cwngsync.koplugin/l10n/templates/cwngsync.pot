@@ -341,7 +341,7 @@ msgid "Your CWNG address"
 msgstr ""
 
 #: cwng_setup_flow.lua:268
-msgid "The address you open CWNG at in a browser, for example books.example.com or 192.168.1.20:8083."
+msgid "The address you open CWNG at in a browser, for example books.example.com or explicitly http://192.168.1.20:8083 for plain HTTP."
 msgstr ""
 
 #: cwng_setup_flow.lua:280
@@ -778,4 +778,32 @@ msgstr ""
 
 #: main.lua:2636
 msgid "Highlights synced: %1 to device."
+msgstr ""
+
+#: main.lua
+msgid "Resume"
+msgstr ""
+
+#: main.lua
+msgid "Keep reading here"
+msgstr ""
+
+#: main.lua
+msgid "Resume at the saved position (%1%) or keep reading here?"
+msgstr ""
+
+#: cwng_library_runtime.lua
+msgid "%1 is downloaded."
+msgstr ""
+
+#: cwng_auto_sync.lua
+msgid "Reading position for %1: this device %2%, server %3%."
+msgstr ""
+
+#: cwng_auto_sync.lua
+msgid "Use this device's position"
+msgstr ""
+
+#: cwng_auto_sync.lua
+msgid "Keep server position"
 msgstr ""

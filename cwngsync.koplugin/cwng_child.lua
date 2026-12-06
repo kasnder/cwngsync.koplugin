@@ -37,6 +37,21 @@ function jobs.fetch(spec)
     return function() return Fetch.toFile(spec) end
 end
 
+-- cwng_inventory_scan.lua.
+function jobs.scan(spec)
+    local deps = {
+        lfs = require("libs/libkoreader-lfs"),
+        md5 = require("ffi/sha2").md5,
+    }
+    local Placeholder = require("cwng_placeholder")
+    local has_json, json = pcall(require, "json")
+    deps.placeholderId = function(path)
+        return Placeholder.readId(path, deps.lfs, has_json and json)
+    end
+    local Scan = require("cwng_inventory_scan")
+    return function() return Scan.run(spec, deps) end
+end
+
 local dir = (arg and arg[0] or ""):match("^(.*/)") or "./"
 local ready, run = pcall(function()
     require("setupkoenv")

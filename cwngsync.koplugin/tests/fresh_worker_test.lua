@@ -46,6 +46,7 @@ print("has monolibtic? yes")
 io.write("lib_search_path: libs/?\n")
 local seen = %q
 if pcall(require, "lfs") then package.loaded["libs/libkoreader-lfs"] = require("lfs") end
+package.loaded["ffi/sha2"] = { md5 = dofile(%q) }
 package.loaded["socket.http"] = { request = function(req)
     local cmd = io.open("/proc/self/cmdline", "rb")
     local line = cmd and cmd:read("*a") or ""
@@ -62,7 +63,7 @@ package.loaded["socket"] = { tcp = function() end }
 package.loaded["ltn12"] = { sink = { file = function(f)
     return function(chunk) if chunk then f:write(chunk) else f:close() end return 1 end
 end } }
-]], seen_path))
+]], seen_path, here .. "/fixtures/fake_md5.lua"))
 
 local queue, holds = {}, 0
 package.loaded["ui/uimanager"] = {
@@ -153,6 +154,52 @@ end)
 assert(result[1] == true and readFile(target) == "ebook", "a library file downloads in a fresh process")
 assert(readFile(seen_path):find("^https://books/syncs/library/books/7\n"), "to the url it was given")
 print("PASS: a library file downloads in a fresh process")
+
+-- A library scan: the same result as the scan run here, in-process.
+if has_lfs then
+    local library = root .. "/library"
+    os.execute("mkdir -p '" .. library .. "/Author'")
+    writeFile(library .. "/Author/Book.epub", string.rep("b", 3000))
+    writeFile(library .. "/Author/Other.pdf", "pdf")
+    writeFile(library .. "/notes.txt", "not a book")
+    local spec = { root = library, matching = "binary", suffixes = { epub = true, pdf = true }, sidecar = {} }
+    spec.placeholders = { recorded = {} }
+    for i = 1, 10000 do
+        spec.placeholders.recorded[library .. "/recorded-book-" .. i .. ".epub"] = true
+    end
+    -- Delay the child's stdin read until the parent runs its next UI callback.
+    local gate = root .. "/start-scan"
+    setup(string.format([[
+local ffi = require("ffi")
+ffi.cdef("int usleep(unsigned int);")
+local ready
+for i = 1, 300 do
+    ready = io.open(%q, "r")
+    if ready then break end
+    ffi.C.usleep(10000)
+end
+assert(ready, "parent UI stalled during worker startup"):close()
+]], gate) .. readFile(root .. "/setupkoenv.lua"))
+    queue[#queue + 1] = function() writeFile(gate, "ready") end
+    result = run(function()
+        return Worker.await(function() error("the scan ran in a fork") end, 60, false, { job = "scan", spec = spec })
+    end)
+    local scan = result[1]
+    local expected = require("cwng_inventory_scan").run(spec,
+        { lfs = require("lfs"), md5 = dofile(here .. "/fixtures/fake_md5.lua") })
+    table.sort(scan.items, function(a, b) return a.lpath < b.lpath end)
+    table.sort(expected.items, function(a, b) return a.lpath < b.lpath end)
+    assert(#scan.items == 2 and #expected.items == 2, "two books")
+    for i, item in ipairs(expected.items) do
+        local got = scan.items[i]
+        assert(got.lpath == item.lpath and got.checksum == item.checksum and got.size == item.size
+            and got.mtime == item.mtime, "the fresh process found " .. item.lpath .. " as the scan here does")
+    end
+    assert(scan.root == library and launches == 3 and #warnings == 0, "without a fork")
+    print("PASS: a library scan runs in a fresh process")
+else
+    print("SKIP: the fresh scan needs LuaFileSystem")
+end
 
 -- A process that cannot set itself up: the download moves to a fork, and so
 -- does every later one.
