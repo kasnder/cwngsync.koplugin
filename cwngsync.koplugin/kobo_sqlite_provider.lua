@@ -166,11 +166,22 @@ function KoboSqliteProvider.backup()
     local path = db_path()
     local src = io.open(path, "rb")
     if not src then return false end
-    local data = src:read("*a"); src:close()
     local bak = path .. ".cwn-bak-" .. os.date("!%Y%m%dT%H%M%SZ")
     local out = io.open(bak, "wb")
-    if not out then return false end
-    out:write(data); out:close()
+    if not out then src:close(); return false end
+    -- In pieces: the database can be larger than the memory KOReader has spare.
+    local copied = true
+    while true do
+        local chunk, read_error = src:read(1024 * 1024)
+        if not chunk then
+            copied = read_error == nil
+            break
+        end
+        if not out:write(chunk) then copied = false; break end
+    end
+    src:close()
+    if not out:close() then copied = false end
+    if not copied then os.remove(bak); return false end
     return bak
 end
 
