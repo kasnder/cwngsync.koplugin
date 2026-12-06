@@ -22,10 +22,10 @@ local function loadProductionFunction(env)
     local source = file:read("*a")
     file:close()
 
-    local header = "function CWNGSync:collectDeliveries("
+    local header = "function CWNGSync:getDeliveryReceipt("
     local start = assert(source:find(header, 1, true),
         "collectDeliveries not found in main.lua")
-    local following = assert(source:find("\nfunction CWNGSync:", start + 1, true),
+    local following = assert(source:find("\nfunction CWNGSync:refreshLibraryViews(", start + 1, true),
         "function following collectDeliveries not found")
     local body = source:sub(start, following - 1)
     local chunk = "local CWNGSync = {}\n" .. body .. "\nreturn CWNGSync\n"
@@ -116,6 +116,9 @@ local function newHarness(options)
         },
     }
 
+    client.download_delivery = options.download
+    if options.install then env.Delivery.install = options.install end
+
     function client:claim_delivery(...)
         calls.claims = calls.claims + 1
         local arguments = { ... }
@@ -127,6 +130,7 @@ local function newHarness(options)
         local delivery_id = arguments[5]
         local callback = arguments[#arguments]
         calls.completions[delivery_id] = (calls.completions[delivery_id] or 0) + 1
+        if options.defer_completion then pending.completion = callback; return end
         callback(not options.completion_fails, {},
             options.completion_fails and "completion failed" or nil)
     end
@@ -280,7 +284,73 @@ local function testEveryTerminalReturnReleasesOwnership()
     end, "a completion failure must release collection ownership")
 end
 
+local function testAccountChangeDuringCollection()
+    local function switch(h)
+        h.self.settings = { server = "https://new.test", username = "new", password = "new-password" }
+    end
+    local h = newHarness()
+    h.collect(false)
+    h.pending.inventory[1](true)
+    switch(h)
+    h.pending.claims[1](true, { delivery = delivery })
+    assert(not next(h.calls.installs) and not h.self.delivery_collection_running)
+
+    local installed, removed
+    h = newHarness({
+        install = function(book, root, opts)
+            opts.remove = function(path) removed = path end
+            opts.rename = function() installed = true end
+            local result, reason = require("delivery").install(book, root, opts)
+            assert(reason == "connection changed")
+            return result, reason
+        end,
+        download = function(_, username, password)
+            assert(username == "reader" and password == "password")
+            switch(h)
+            return true, 42, "checksum"
+        end,
+    })
+    h.collect(false)
+    h.pending.inventory[1](true)
+    h.pending.claims[1](true, { delivery = delivery })
+    assert(removed == "/books/Queued.epub.cwngsync.part" and not installed)
+    assert(not next(h.calls.completions) and not h.self.delivery_collection_running)
+
+    h = newHarness({ defer_completion = true })
+    h.self.clearDeliveryReceipt = function() error("stale completion cleared a receipt") end
+    h.collect(false)
+    h.pending.inventory[1](true)
+    h.pending.claims[1](true, { delivery = delivery })
+    switch(h)
+    h.pending.completion(true)
+    assert(#h.pending.ticks == 0 and not h.self.delivery_collection_running)
+end
+
+local function testReceiptsBelongToTheirAccount()
+    local first = { delivery_id = 7, checksum = "first" }
+    local receipts = { ["7"] = first }
+    local plugin = loadProductionFunction(setmetatable({
+        G_reader_settings = {
+            readSetting = function() return receipts end,
+            saveSetting = function(_, _, value) receipts = value end,
+        },
+    }, { __index = _G }))
+    local owner = "first"
+    plugin.accountOwner = function() return owner end
+    assert(not plugin:getDeliveryReceipt(7, "second"))
+    assert(plugin:getDeliveryReceipt(7, "first") == first)
+    plugin:persistDeliveryReceipt(first)
+    owner = "second"
+    assert(not plugin:getDeliveryReceipt(7, "first"))
+    plugin:persistDeliveryReceipt({ delivery_id = 7, checksum = "second" })
+    plugin:clearDeliveryReceipt(7)
+    owner = "first"
+    assert(plugin:getDeliveryReceipt(7) == first)
+end
+
 local tests = {
+    testReceiptsBelongToTheirAccount,
+    testAccountChangeDuringCollection,
     testOverlappingExternalTriggerIsRejectedButContinuationsRun,
     testEveryTerminalReturnReleasesOwnership,
 }

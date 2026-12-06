@@ -1409,14 +1409,21 @@ function CWNGSync:syncDeviceCapabilities(interactive, ensure_networking)
     drainDeletions(50)
 end
 
-function CWNGSync:getDeliveryReceipt(delivery_id)
+function CWNGSync:getDeliveryReceipt(delivery_id, expected_checksum)
     local receipts = G_reader_settings:readSetting(DELIVERY_RECEIPTS_KEY) or {}
-    return receipts[tostring(delivery_id)]
+    local receipt = receipts[self:accountOwner() .. ":" .. delivery_id]
+    if receipt then return receipt end
+    -- Old receipts have no owner. Reuse one only if this claim identifies
+    -- the same content. Delivery.install also verifies the file on disk.
+    local legacy = receipts[tostring(delivery_id)]
+    if legacy and type(expected_checksum) == "string" and expected_checksum ~= ""
+            and legacy.checksum == expected_checksum then return legacy end
 end
 
 function CWNGSync:persistDeliveryReceipt(receipt)
     local receipts = G_reader_settings:readSetting(DELIVERY_RECEIPTS_KEY) or {}
-    receipts[tostring(receipt.delivery_id)] = receipt
+    receipts[tostring(receipt.delivery_id)] = nil
+    receipts[self:accountOwner() .. ":" .. receipt.delivery_id] = receipt
     G_reader_settings:saveSetting(DELIVERY_RECEIPTS_KEY, receipts)
     if G_reader_settings.flush then
         local ok, error_message = pcall(G_reader_settings.flush, G_reader_settings)
@@ -1428,6 +1435,7 @@ end
 function CWNGSync:clearDeliveryReceipt(delivery_id)
     local receipts = G_reader_settings:readSetting(DELIVERY_RECEIPTS_KEY) or {}
     receipts[tostring(delivery_id)] = nil
+    receipts[self:accountOwner() .. ":" .. delivery_id] = nil
     G_reader_settings:saveSetting(DELIVERY_RECEIPTS_KEY, receipts)
     if G_reader_settings.flush then
         pcall(G_reader_settings.flush, G_reader_settings)
@@ -1438,39 +1446,41 @@ end
 function CWNGSync:collectDeliveries(
         interactive, ensure_networking, remaining, collected, inventory_ready,
         collection_token)
-    local collection_owned
-    if collection_token ~= nil then
-        -- Only a continuation holding the live run's opaque token may recurse.
-        -- A delayed callback from an already-finished run is stale and must not
-        -- silently resurrect collection after ownership has been released.
-        collection_owned = self.delivery_collection_running == collection_token
-        if not collection_owned then return end
-    elseif self.delivery_collection_running ~= nil then
-        -- ReaderReady, NetworkConnected and the manual menu all enter without
-        -- a token.  While a run is in flight, those are overlapping external
-        -- triggers rather than continuations of the owner.
+    if collection_token then
+        if self.delivery_collection_running ~= collection_token then return end
+    elseif self.delivery_collection_running then
         logger.dbg("CWNGSync: delivery collection already running")
         return
     else
-        collection_token = {}
+        collection_token = {
+            server = self.settings.server,
+            username = self.settings.username,
+            password = self.settings.password,
+        }
         self.delivery_collection_running = collection_token
-        collection_owned = true
     end
 
     local function releaseCollection()
-        if collection_owned and self.delivery_collection_running == collection_token then
+        if self.delivery_collection_running == collection_token then
             self.delivery_collection_running = nil
         end
     end
+    local function current()
+        return self.delivery_collection_running == collection_token
+            and self.settings.server == collection_token.server
+            and self.settings.username == collection_token.username
+            and self.settings.password == collection_token.password
+    end
+    if not current() then return releaseCollection() end
 
     remaining = remaining or 20
     collected = collected or 0
-    if not self.settings.username or not self.settings.password then
+    if not collection_token.username or not collection_token.password then
         if interactive then promptLogin() end
         releaseCollection()
         return
     end
-    if not ensureServerConfigured(self.settings.server) then
+    if not ensureServerConfigured(collection_token.server) then
         releaseCollection()
         return
     end
@@ -1511,7 +1521,7 @@ function CWNGSync:collectDeliveries(
 
     local CWNGSyncClient = require("CWNGSyncClient")
     local client = CWNGSyncClient:new{
-        service_url = self.settings.server .. "/kosync",
+        service_url = collection_token.server .. "/kosync",
         service_spec = self.path .. "/api.json",
     }
     local free_space, total_space = self:getStorageSpace(root_path)
@@ -1521,13 +1531,14 @@ function CWNGSync:collectDeliveries(
         return
     end
     client:claim_delivery(
-        self.settings.username,
-        self.settings.password,
+        collection_token.username,
+        collection_token.password,
         Device.model,
         self.device_id,
         free_space,
         total_space,
         function(ok, body, reason)
+            if not current() then return releaseCollection() end
             if not ok or type(body) ~= "table" then
                 logger.warn("CWNGSync: delivery claim failed", reason or "unknown error")
                 if interactive then
@@ -1554,7 +1565,7 @@ function CWNGSync:collectDeliveries(
             end
 
             local installed, install_error, refusal_space = Delivery.install(delivery, root_path, {
-                receipt = self:getDeliveryReceipt(delivery.id),
+                receipt = self:getDeliveryReceipt(delivery.id, delivery.checksum),
                 attributes = lfs.attributes,
                 digest = function(path) return self:getDocumentContentDigest(path) end,
                 sanitize = function(name, path)
@@ -1570,15 +1581,18 @@ function CWNGSync:collectDeliveries(
                     return current_free or 0
                 end,
                 download = function(temp_path)
-                    return client:download_delivery(
-                        self.settings.username,
-                        self.settings.password,
+                    local ok, length, checksum, reason = client:download_delivery(
+                        collection_token.username,
+                        collection_token.password,
                         Device.model,
                         self.device_id,
                         delivery,
                         temp_path)
+                    if ok and not current() then return false, nil, nil, "connection changed" end
+                    return ok, length, checksum, reason
                 end,
             })
+            if not current() then return releaseCollection() end
             if not installed then
                 logger.warn("CWNGSync: queued book was not installed", install_error)
                 if install_error == "insufficient storage" then
@@ -1586,7 +1600,7 @@ function CWNGSync:collectDeliveries(
                     current_free = current_free or tonumber(refusal_space) or 0
                     current_total = current_total or math.max(total_space, current_free)
                     client:refuse_delivery(
-                        self.settings.username, self.settings.password, Device.model,
+                        collection_token.username, collection_token.password, Device.model,
                         self.device_id, delivery.id, delivery.claim_token,
                         "insufficient_storage", current_free, current_total,
                         function(refused, _refusal_body, refusal_reason)
@@ -1612,8 +1626,8 @@ function CWNGSync:collectDeliveries(
             self:refreshLibraryViews({ installed.path })
             Home.bookArrived(installed.path)
             client:complete_delivery(
-                self.settings.username,
-                self.settings.password,
+                collection_token.username,
+                collection_token.password,
                 Device.model,
                 self.device_id,
                 delivery.id,
@@ -1623,6 +1637,7 @@ function CWNGSync:collectDeliveries(
                 installed.size,
                 installed.mtime,
                 function(completed, _complete_body, complete_reason)
+                    if not current() then return releaseCollection() end
                     if not completed then
                         logger.warn("CWNGSync: queued book completion failed",
                             complete_reason or "unknown error")
@@ -1639,9 +1654,7 @@ function CWNGSync:collectDeliveries(
                     self:clearDeliveryReceipt(delivery.id)
                     logger.info("CWNGSync: queued book installed", installed.lpath)
                     if remaining > 1 then
-                        -- Not nextTick: as with deletions, each claim and
-                        -- download blocks, and a chain of tasks due at once
-                        -- holds the screen until the last book (#2329).
+                        -- Yield between installs so input can run.
                         UIManager:scheduleIn(0.5, function()
                             self:collectDeliveries(
                                 interactive, false, remaining - 1, collected + 1,
