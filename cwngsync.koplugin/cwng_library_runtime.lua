@@ -17,6 +17,7 @@ local Device = require("device")
 local DocSettings = require("docsettings")
 local InfoMessage = require("ui/widget/infomessage")
 local Json = require("json")
+local Placeholder = require("cwng_placeholder")
 local Library = require("cwng_library")
 local Setup = require("cwng_setup")
 local LuaSettings = require("luasettings")
@@ -31,7 +32,6 @@ local _ = require("cwng_l10n")
 
 local Runtime = {}
 
-local PLACEHOLDER_MAX_BYTES = 1024 * 1024
 -- Automatic syncs (network up, wake, file browser shown) are at most this
 -- often. A manual "Sync now" and the first sync after setup ignore it.
 local LIBRARY_SYNC_INTERVAL = 5 * 60
@@ -314,31 +314,8 @@ function Runtime:newSyncClient()
     }
 end
 
--- The book id written inside a placeholder by the server, or nil for any
--- other file. Only small files are opened; a real book is never unzipped here.
 function Runtime.readPlaceholderId(path)
-    local attributes = lfs.attributes(path)
-    if not attributes or attributes.mode ~= "file" or attributes.size > PLACEHOLDER_MAX_BYTES then
-        return nil
-    end
-    local ok_require, Archiver = pcall(require, "ffi/archiver")
-    if not ok_require then return nil end
-    local arc = Archiver.Reader:new()
-    if not arc:open(path) then return nil end
-    -- The reader only knows an entry once it has walked past it, so a lookup
-    -- by name before iterating finds nothing.
-    local ok, content = pcall(function()
-        for entry in arc:iterate() do
-            if entry.path == "META-INF/cwng-placeholder.json" then
-                return arc:extractToMemory(entry.path)
-            end
-        end
-    end)
-    pcall(arc.close, arc)
-    if not ok or type(content) ~= "string" or content == "" then return nil end
-    local ok_json, data = pcall(Json.decode, content)
-    if ok_json and type(data) == "table" then return tonumber(data.book_id) end
-    return nil
+    return Placeholder.readId(path, lfs, Json)
 end
 
 local function openDocumentPath()
@@ -375,20 +352,27 @@ end
 -- all is asked directly: a cover fetched just before KOReader closed has no
 -- record yet (#2329), and is still not a book on the device.
 function Runtime:libraryPlaceholderTest()
+    local records = self:libraryPlaceholderSpec()
+    return function(path)
+        return Placeholder.matches(records, path, lfs, Runtime.readPlaceholderId)
+    end
+end
+
+-- The same records for a fresh process to apply (cwng_inventory_scan.lua):
+-- plain tables, no functions.
+function Runtime:libraryPlaceholderSpec()
     local state = self:getLibraryState()
-    local index = Library.placeholderIndex(state)
-    local recorded = {}
+    local sizes, recorded = {}, {}
+    for path, known in pairs(Library.placeholderIndex(state)) do
+        -- A record without a size never matches a file, as above.
+        sizes[path] = type(known.size) == "number" and known.size or -1
+    end
     for _, known in pairs(state.books or {}) do
         if known.path then recorded[known.path] = true end
     end
     local root = self.settings and self.settings.library_root
     local prefix = type(root) == "string" and root ~= "" and root:gsub("/*$", "/") or nil
-    return function(path)
-        local known = index[path]
-        if known then return lfs.attributes(path, "size") == known.size end
-        if recorded[path] or not prefix or path:sub(1, #prefix) ~= prefix then return false end
-        return Runtime.readPlaceholderId(path) ~= nil
-    end
+    return { sizes = sizes, recorded = recorded, prefix = prefix }
 end
 
 local function isoToTime(value)
@@ -452,7 +436,7 @@ function Runtime:fetchPlaceholder(client, book, path, timeouts)
         return false, nil, (status == nil or GATEWAY_ERRORS[status]) and "unanswered" or nil
     end
     local a = lfs.attributes(temp)
-    if not a or a.size == 0 or a.size > PLACEHOLDER_MAX_BYTES
+    if not a or a.size == 0 or a.size > Placeholder.max_bytes
             or Runtime.readPlaceholderId(temp) ~= book.book_id then
         os.remove(temp)
         logger.warn("CWNGSync: server returned something that is not this book's placeholder", book.book_id)
