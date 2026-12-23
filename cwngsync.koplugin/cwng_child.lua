@@ -44,6 +44,46 @@ function jobs.fetch(spec)
     end
 end
 
+-- cwng_inventory_scan.lua.
+function jobs.scan(spec)
+    local deps = {
+        lfs = require("libs/libkoreader-lfs"),
+        md5 = require("ffi/sha2").md5,
+        isOurName = require("cwng_library").isOurName,
+    }
+    -- Runtime.readPlaceholderId: a placeholder is a small archive naming its
+    -- book. Without libarchive no file is taken for one, as in KOReader.
+    local has_archiver, Archiver = pcall(require, "ffi/archiver")
+    local has_json, Json = pcall(require, "json")
+    if has_archiver and spec.placeholders then
+        deps.placeholderId = function(path)
+            local attributes = deps.lfs.attributes(path)
+            if not attributes or attributes.mode ~= "file" or attributes.size > spec.placeholders.max_bytes then
+                return nil
+            end
+            local arc = Archiver.Reader:new()
+            if not arc:open(path) then return nil end
+            local ok, content = pcall(function()
+                for entry in arc:iterate() do
+                    if entry.path == "META-INF/cwng-placeholder.json" then
+                        return arc:extractToMemory(entry.path)
+                    end
+                end
+            end)
+            pcall(arc.close, arc)
+            if not ok or type(content) ~= "string" or content == "" then return nil end
+            if has_json then
+                local decoded, data = pcall(Json.decode, content)
+                if decoded and type(data) == "table" then return tonumber(data.book_id) end
+                return nil
+            end
+            return tonumber(content:match('"book_id"%s*:%s*"?(%d+)'))
+        end
+    end
+    local Scan = require("cwng_inventory_scan")
+    return function() return Scan.run(spec, deps) end
+end
+
 local dir = (arg and arg[0] or ""):match("^(.*/)") or "./"
 local ready, run = pcall(function()
     require("setupkoenv")
