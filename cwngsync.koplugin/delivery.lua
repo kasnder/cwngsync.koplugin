@@ -4,7 +4,7 @@
 -- exercised with the shipped Lua runtime. The caller supplies filesystem,
 -- checksum, download and durable-settings operations.
 
-local Delivery = {}
+local Delivery = { ALREADY_DOWNLOADING = "already being downloaded" }
 local STORAGE_HEADROOM = 128 * 1024
 
 local function join(root, name)
@@ -78,7 +78,8 @@ function Delivery.install(delivery, root, opts)
 
     local downloaded, content_length, response_checksum, reason = opts.download(temp_path)
     if not downloaded then
-        opts.remove(temp_path)
+        -- Another download is still writing that file.
+        if reason ~= Delivery.ALREADY_DOWNLOADING then opts.remove(temp_path) end
         return nil, reason or "download failed"
     end
     local attributes = opts.attributes(temp_path)

@@ -67,6 +67,8 @@ local function newHarness(options)
             return server ~= nil and server ~= ""
         end,
         InfoMessage = { new = function(_, value) return value end },
+        Background = { run = function(fn, ...) fn(...) end },
+        pcall = pcall,
         Home = { bookArrived = function(path) table.insert(calls.arrivals, path) end },
         logger = {
             dbg = function() end,
