@@ -7,23 +7,24 @@
 -- without any, and KOReader then does the work itself.
 local buffer = require("string.buffer")
 local REPLY_FD = 3
+-- KOReader's modules tell on stdout how they load. That is KOReader's
+-- crash.log, and every request would add its lines to it.
+print = function() end -- luacheck: ignore
+io.output("/dev/null")
 local function pack(...) return { n = select("#", ...), ... } end
 
 local jobs = {}
 
--- Downloads spec.files one after the other: { url, headers, path } each.
--- Returns a list with each one's results from Fetch.toFile. After
--- spec.stop_after requests in a row that got no answer the rest are left out:
--- each would only wait out its timeouts too.
-function jobs.fetch(spec)
+-- What socketutil:set_timeout does in KOReader. socketutil itself loads
+-- KOReader's device module, which has no business here.
+local function limitWaiting(spec)
     local http = require("socket.http")
     local socket = require("socket")
-    -- What socketutil:set_timeout does in KOReader. socketutil itself loads
-    -- KOReader's device module, which has no business here.
     http.TIMEOUT = spec.block
     local has_https, https = pcall(require, "ssl.https")
     if has_https then https.TIMEOUT = spec.block end
     if spec.user_agent then http.USERAGENT = spec.user_agent end
+    http.PROXY = spec.proxy
     local tcp = socket.tcp
     socket.tcp = function(...)
         local sock, err = tcp(...)
@@ -32,6 +33,41 @@ function jobs.fetch(spec)
         sock:settimeout(spec.total, "t")
         return sock
     end
+    return http
+end
+
+-- One small request: { url, method, headers, body }. Returns the status, the
+-- headers and the body; or false and why there was no answer.
+function jobs.http(spec)
+    local http = limitWaiting(spec)
+    local ltn12 = require("ltn12")
+    return function()
+        local chunks = {}
+        local sent, status, headers = http.request{
+            url = spec.url,
+            method = spec.method,
+            headers = spec.headers,
+            source = spec.body and ltn12.source.string(spec.body) or nil,
+            sink = ltn12.sink.table(chunks),
+            redirect = false,
+        }
+        if not sent then return false, tostring(status) end
+        return status, headers, table.concat(chunks)
+    end
+end
+
+-- Whether the server's port opens: server_reach.lua's question.
+function jobs.probe(spec)
+    local opens = require("cwng_fetch").opens
+    return function() return opens(spec.host, spec.port, spec.seconds) end
+end
+
+-- Downloads spec.files one after the other: { url, headers, path } each.
+-- Returns a list with each one's results from Fetch.toFile. After
+-- spec.stop_after requests in a row that got no answer the rest are left out:
+-- each would only wait out its timeouts too.
+function jobs.fetch(spec)
+    limitWaiting(spec)
     local Fetch = require("cwng_fetch")
     return function()
         local results, unanswered = {}, 0

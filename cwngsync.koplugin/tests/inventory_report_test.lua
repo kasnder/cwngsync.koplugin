@@ -62,6 +62,10 @@ local plugin = setmetatable({ settings = { server = "s", username = "ann", passw
     { __index = CWNGSync })
 function plugin:inventoryScanJob() return { job = "scan", spec = { root = "/books" } } end
 function plugin:getStorageSpace() return 1, 2 end
+function plugin:stillConcerned()
+    local username = self.settings.username
+    return function() return self.settings.username == username end
+end
 function plugin:getInventoryBooks() blocking = blocking + 1 return { "/books/here.epub" }, "/books" end
 function plugin:buildInventory(paths, root)
     local items = {}

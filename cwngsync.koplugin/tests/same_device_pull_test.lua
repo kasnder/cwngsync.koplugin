@@ -81,7 +81,10 @@ local function pull(opts)
         pcall = pcall, type = type, tonumber = tonumber, require = function(name)
             if name == "CWNGSyncClient" then
                 local Client = {
-                    get_progress = function(_, _, _, _, device, device_id, callback) callback(true, opts.remote) end,
+                    get_progress = function(_, _, _, _, device, device_id, callback)
+                        if opts.meanwhile then opts.meanwhile(opts) end
+                        callback(true, opts.remote)
+                    end,
                 }
                 Client.new = function(_, o) return setmetatable(o, { __index = Client }) end
                 return Client
@@ -119,6 +122,8 @@ local function pull(opts)
         ensureServerConfigured = function() return true end,
         API_CALL_DEBOUNCE_DELAY = 25,
         SYNC_STRATEGY = { PROMPT = 1, SILENT = 2, DISABLE = 3 },
+        Pending = require("cwng_pending"),
+        tostring = tostring,
         table = table,
         setmetatable = setmetatable,
     }
@@ -126,7 +131,8 @@ local function pull(opts)
     local plugin = setmetatable({
         settings = {
             username = "u", password = "p", server = "http://cwng",
-            sync_forward = env.SYNC_STRATEGY.PROMPT, sync_backward = env.SYNC_STRATEGY.DISABLE,
+            sync_forward = opts.sync_forward or env.SYNC_STRATEGY.PROMPT,
+            sync_backward = opts.sync_backward or env.SYNC_STRATEGY.DISABLE,
         },
         device_id = THIS_ID,
         pull_timestamp = opts.pull_timestamp or 0,
@@ -134,6 +140,7 @@ local function pull(opts)
         last_page_turn_timestamp = 0,
         path = ".",
         hasCurrentDocument = function() return true end,
+        stillConcerned = function() return function() return not opts.closed end end,
         getCurrentDocumentFile = function() return "/mnt/onboard/book.epub" end,
         getDocumentDigest = function() return "digest" end,
         getLastPercent = function() return opts.local_percent end,
@@ -277,6 +284,28 @@ local function testSyncNowKeepsAPlaceItCouldNotSend()
     assert(pull(opts).synced_to, "an unsent read status does not hold the pull back")
 end
 
+-- KOReader stays usable while the server is asked.
+local function testAnAnswerFindsTheReaderElsewhere()
+    local elsewhere = { device = "Other", device_id = "other", percentage = 0.62,
+        progress = "/body/DocFragment[7].0", timestamp = 10 }
+    local opts = { local_percent = 0.3, local_progress = "/body/DocFragment[4].0", remote = elsewhere,
+        sync_forward = 2, sync_backward = 2 }
+    local seen = pull(opts)
+    assert(seen.synced_to and seen.confirms == 0, "without asking, as set")
+    opts.meanwhile = function(o) o.local_progress = "/body/DocFragment[5].0" end
+    seen = pull(opts)
+    assertEqual(seen.confirms, 1, "pages turned meanwhile are not taken away without asking")
+    opts.local_percent = 0.7
+    opts.local_progress = "/body/DocFragment[4].0"
+    seen = pull(opts)
+    assertEqual(seen.confirms, 1, "nor by a place further back")
+    opts.meanwhile = function(o) o.closed = true end
+    seen = pull(opts)
+    assertEqual(seen.synced_to, nil, "an answer for a book that was closed is dropped")
+    assertEqual(#seen.messages + seen.confirms, 0, "without a word")
+end
+
+testAnAnswerFindsTheReaderElsewhere()
 testSyncNowPullsRightAfterAnAutomaticPull()
 testSyncNowKeepsAPlaceItCouldNotSend()
 testManualPullAfterWipeRestoresOwnPosition()

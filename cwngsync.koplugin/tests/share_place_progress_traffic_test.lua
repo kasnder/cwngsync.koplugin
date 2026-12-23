@@ -81,6 +81,7 @@ for _, method in ipairs({'getProgress','pullLibraryProgress','updateProgress'}) 
         local plugin={settings={username='reader',password='secret',server='https://cwng.invalid'},
             device_id='raw',path='..',pull_timestamp=0,push_timestamp=0,
             hasCurrentDocument=function() return true end,
+            stillConcerned=function() return function() return true end end,
             getCurrentDocumentFile=function() return '/books/b.epub' end,
             getDocumentDigest=function() return 'digest' end,
             getLibraryBooksForSync=function() return {'/books/b.epub'},true,'/books' end,

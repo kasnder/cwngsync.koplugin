@@ -76,7 +76,7 @@ local function arrive(opts)
             return { get_progress = function(_, _, _, digest, _, _, callback, inline, content_digest)
                 asked = asked + 1
                 assertEqual(digest, "digest", "asks about this book")
-                assertEqual(inline, true, "the answer is needed before the book opens")
+                assertEqual(inline, "wait", "the answer is needed before the book opens")
                 assertEqual(content_digest, opts.expected_digest, "names the file just downloaded")
                 if opts.remote then callback(true, opts.remote) else callback(false, nil) end
             end }

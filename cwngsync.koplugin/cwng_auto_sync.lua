@@ -131,6 +131,19 @@ function AutoSync:saveBookSetting(file, key, value)
     if not ok then logger.warn("CWNGSync: could not update book settings", file, err) end
 end
 
+-- KOReader stays usable while a request is out. The function returned here
+-- tells whether its answer still concerns the account it was asked for, and,
+-- with `file`, the book that was open then.
+function AutoSync:stillConcerned(file)
+    local s = self.settings
+    local server, username, password = s.server, s.username, s.password
+    return function()
+        s = self.settings
+        return s.server == server and s.username == username and s.password == password
+            and (file == nil or (self:hasCurrentDocument() and self:getCurrentDocumentFile() == file))
+    end
+end
+
 -- A re-render can report the same locator multiple times without new reading.
 -- A time from before 2000 or after now was read off a clock that has been
 -- corrected since (a flat battery, the first Wi-Fi), so it starts over.
@@ -343,7 +356,11 @@ function AutoSync:startCopyAtSavedPlace(file)
         if summary and summary.status == "complete" then return end
         local digest = self:getDocumentDigest(file)
         if not digest then return end
+        local concerned = self:stillConcerned()
         local function place(progress, percentage)
+            -- Opened while the server was asked: it is read on from there.
+            local reader = readerInstance()
+            if not concerned() or reader and reader.document and reader.document.file == file then return end
             percentage = tonumber(percentage)
             if progress == nil or not percentage or percentage <= 0 or percentage >= 1 then return end
             self:applyProgressToBook(file, progress, percentage)
@@ -359,7 +376,7 @@ function AutoSync:startCopyAtSavedPlace(file)
                 body = ok and decodeBody(body)
                 local remote = SyncLogic.resolveRemotePosition(body)
                 if remote.kind == "locator" then place(remote.progress, remote.percentage) end
-            end, true, SyncLogic.progressContentDigest(self, digest, file))
+            end, "wait", SyncLogic.progressContentDigest(self, digest, file))
     end)
     if not placed then logger.warn("CWNGSync: could not place a new copy", file, err) end
 end

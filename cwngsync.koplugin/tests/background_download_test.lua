@@ -61,15 +61,25 @@ package.loaded["socket.http"] = { request = function(req)
     log:close()
     if req.url:find("gone") then return nil, "timeout" end
     if req.url:find("slow") then while true do end end
+    if req.url:find("syncs") then
+        local body = req.source and req.source() or "-"
+        if req.url:find("silent") then return nil, "wantread" end
+        req.sink('{"asked":"' .. req.method .. " " .. body .. '"}')
+        return 1, 200, { ["content-type"] = "application/json" }, "HTTP/1.1 200 OK"
+    end
     if req.url:find("missing") then return 1, 404, {}, "HTTP/1.1 404 NOT FOUND" end
     req.sink("ebook")
     req.sink(nil)
     return 1, 200, { ["content-length"] = "5", ["x-cwng-checksum"] = "abc" }, "HTTP/1.1 200 OK"
 end }
-package.loaded["socket"] = { tcp = function() end }
+package.loaded["socket"] = { tcp = function() return {
+    settimeout = function() end, close = function() end,
+    connect = function(_, host) if host == "here" then return 1 end return nil, "timeout" end,
+} end }
 package.loaded["ltn12"] = { sink = { file = function(file)
     return function(chunk) if chunk then file:write(chunk) else file:close() end return 1 end
-end } }
+end, table = function(list) return function(chunk) list[#list + 1] = chunk return 1 end end },
+source = { string = function(text) return function() return text end end } }
 ]], seen)
 
 local queue, awake, forks, blocking, warnings = {}, 0, 0, 0, {}
@@ -212,6 +222,82 @@ assertEqual(select(2, read(seen):gsub("\n", "")), 5, "which stops when the serve
 assertEqual(read(covers[3].path), "ebook", "one not asked for yet waits on disk")
 client:drop_fetched()
 assertEqual(read(covers[3].path), nil, "until it is dropped")
+
+-- The small requests of a sync. Spore runs each middleware in turn; one that
+-- returns a response has made the request.
+package.loaded["Spore"] = { new_from_spec = function()
+    local middlewares = {}
+    return setmetatable({
+        reset_middlewares = function() middlewares = {} end,
+        enable = function(_, name, args)
+            middlewares[#middlewares + 1] = { require("Spore.Middleware." .. name), args }
+        end,
+    }, { __index = function(_, name) return function(_, params)
+        local req = { method = params.payload and "PUT" or "GET", url = "https://books/syncs/" .. name,
+            headers = {}, env = { spore = { body = params.document } }, finalize = function() end }
+        for _, middleware in ipairs(middlewares) do
+            local response = middleware[1].call(middleware[2], req)
+            if response then return response end
+        end
+        blocking = blocking + 1
+        return { status = 200, body = "in KOReader" }
+    end end })
+end }
+package.loaded["Spore.Middleware.Format.JSON"] = { call = function() end }
+local sync = Client:new{ service_url = "https://books", service_spec = "api.json" }
+os.remove(seen)
+forks = 0
+local answers = {}
+local function note(name)
+    return function(ok, body, reason) answers[#answers + 1] = name .. "=" .. tostring(ok and body or reason) end
+end
+sync:pull_annotations("reader", "secret", "digest", "Kindle", "id", note("highlights"))
+sync:get_progress("reader", "secret", "digest", "Kindle", "id", note("place"))
+sync:claim_deletion("reader", "secret", "Kindle", "id", note("deletion"))
+assertEqual(#answers .. "/" .. forks, "0/1", "KOReader goes on at once, with one process at a time")
+loop()
+assertEqual(table.concat(answers, " "),
+    'highlights={"asked":"GET digest"} place={"asked":"GET digest"} deletion={"asked":"GET -"}',
+    "each is answered, in the order asked")
+assertEqual(forks .. "/" .. blocking, "3/0", "none of them from KOReader")
+assertEqual(read(seen):find("on the command line", 1, true), nil, "without the password on a command line")
+
+-- What goes out before the device sleeps cannot wait for a tick that may not come.
+answers = {}
+sync:get_progress("reader", "secret", "digest", "Kindle", "id", note("place"), true)
+assertEqual(table.concat(answers), "place=in KOReader", "an inline request is answered before it returns")
+assertEqual(#queue, 0, "with nothing left to do")
+-- Inside run() one can be waited for without holding the screen.
+blocking = 0
+local waited = start(function()
+    sync:get_progress("reader", "secret", "digest", "Kindle", "id", note("later"), "wait")
+    return #answers
+end)
+assertEqual(waited.values, nil, "KOReader goes on")
+loop()
+assertEqual(waited.values[1] .. "/" .. blocking, "2/0", "and the caller has its answer")
+
+-- An error in what follows an answer must not stop the requests after it.
+answers = {}
+sync:get_progress("reader", "secret", "digest", "Kindle", "id", function() error("a bug") end)
+sync:get_progress("reader", "secret", "digest", "Kindle", "id", note("next"))
+loop()
+assertEqual(#answers .. "/" .. #warnings, "1/1", "it is logged, and the next one goes out")
+sync:get_progress("reader", "secret", "digest", "Kindle", "id", note("after"))
+loop()
+assertEqual(#answers, 2, "as do later ones")
+warnings, blocking = {}, 0
+
+-- Whether a server that gave no answer is back (server_reach.lua).
+for host, expected in pairs({ here = true, away = false }) do
+    local probe = start(function()
+        return Background.request({ job = "probe", spec = { host = host, port = 443, seconds = 2 } })
+    end)
+    loop()
+    assertEqual(probe.values[1], true, "it is asked outside KOReader too")
+    assertEqual(probe.values[2], expected, host)
+end
+assertEqual(#warnings, 0, "without a complaint")
 
 -- A process that hangs is ended.
 local hung = start(function() return Background.request({ job = "fetch", spec = {

@@ -129,6 +129,8 @@ local function testHighlightSyncPullsAsThisDevice()
         device_id = "raw-device-1",
         path = ".",
         hasCurrentDocument = function() return true end,
+        getCurrentDocumentFile = function() return "/books/book.epub" end,
+        stillConcerned = function() return function() return true end end,
         getDocumentDigest = function() return "0123abcd" end,
     }, { __index = CWNGSync })
 

@@ -1,5 +1,6 @@
 --[[
-Runs a book download, or a scan of the library, outside KOReader's own process.
+Runs requests to the server, book downloads and scans of the library outside
+KOReader's own process.
 
 Without Turbo a request holds KOReader's screen until it ends, which for a
 book is as long as the whole download (#3096). A forked copy of KOReader would
@@ -64,6 +65,37 @@ function Background.run(fn, ...)
     local co = coroutine.create(fn)
     ours[co] = true
     resume(co, ...)
+end
+
+-- Requests that take turns: whether one is out, and who waits.
+local turn_taken, line = false, {}
+
+-- Calls fn() as run() does, then done(...) with what pcall(fn) returned.
+-- These take turns, in the order they were asked for: one sync is many small
+-- requests, some of which count on the one before, and a process for each at
+-- once would be a crowd on an older Kindle. done() is called as if outside
+-- run(): nothing it does waits for a process by accident.
+function Background.queue(fn, done)
+    if not Background.available() then return done(pcall(fn)) end
+    local co
+    co = coroutine.create(function()
+        if turn_taken then
+            line[#line + 1] = co
+            coroutine.yield()
+        end
+        turn_taken = true
+        local ok, result = pcall(fn)
+        -- On the next tick, so that done() comes before the next request.
+        UIManager:scheduleIn(0, function()
+            local following = table.remove(line, 1)
+            if following then return resume(following) end
+            turn_taken = false
+        end)
+        ours[co] = nil
+        done(ok, result)
+    end)
+    ours[co] = true
+    resume(co)
 end
 
 -- In the forked child: become ./luajit running cwng_child.lua. The job comes
