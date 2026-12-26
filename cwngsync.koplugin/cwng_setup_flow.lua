@@ -11,6 +11,7 @@ local InputDialog = require("ui/widget/inputdialog")
 local Json = require("json")
 local NetworkMgr = require("ui/network/manager")
 local PairingScreen = require("cwng_pairing_screen")
+local Reach = require("server_reach")
 local Setup = require("cwng_setup")
 local ServerCapabilities = require("server_capabilities")
 local UIManager = require("ui/uimanager")
@@ -22,14 +23,16 @@ local _ = require("cwng_l10n")
 
 local SetupFlow = {}
 
--- Per KOReader session: the welcome is offered once, one pairing at a time.
-local session = { welcomed = false, pairing = nil }
+-- Per KOReader session: the welcome is offered once, one pairing at a time, and
+-- a refused sign-in is asked about once.
+local session = { welcomed = false, pairing = nil, refused = false, refusal_asked = false }
 
 local function hostOf(server)
     return (server or ""):match("^https?://([^/]+)") or server
 end
 
 local function newClient(plugin, server)
+    Reach.tryNow()
     return CWNGSyncClient:new{
         service_url = server .. "/kosync",
         service_spec = plugin.path .. "/api.json",
@@ -40,7 +43,7 @@ end
 -- any of these settings are theirs to keep. What each setting was before is
 -- kept, so turning the library off gives it back.
 function SetupFlow:applyReaderDefaults()
-    local root = self:getLibraryRoot()
+    local root = self:getBooksFolder()
     if root and not util.directoryExists(root) then util.makePath(root) end
     if not G_reader_settings:isTrue("cwngsync_reader_defaults_applied") and root then
         local previous = {}
@@ -71,7 +74,7 @@ end
 function SetupFlow:restoreReaderDefaults()
     local previous = G_reader_settings:readSetting("cwngsync_reader_defaults_previous")
     if type(previous) ~= "table" then return end
-    local ours = Setup.readerDefaults(self:getLibraryRoot())
+    local ours = Setup.readerDefaults(self:getBooksFolder())
     for key, before in pairs(previous) do
         if ours[key] ~= nil and G_reader_settings:readSetting(key) == ours[key] then
             if type(before) == "table" and before.value ~= nil then
@@ -87,7 +90,7 @@ function SetupFlow:restoreReaderDefaults()
 end
 
 function SetupFlow:showLibrary()
-    local root = self:getLibraryRoot()
+    local root = self:getBooksFolder()
     local chooser = self.ui and self.ui.file_chooser
     if root and chooser and chooser.changeToPath and util.directoryExists(root) then
         chooser:changeToPath(root)
@@ -119,6 +122,10 @@ function SetupFlow:connectWith(config, how, on_done)
         if on_done then on_done(false, "unreachable") end
         return
     end
+    if self.settings.server ~= config.server or self.settings.username ~= config.username
+            or self.settings.password ~= config.password then
+        self:prepareConnectionChange()
+    end
     self.settings.server = config.server
     ServerCapabilities.remember(self.settings, body)
     if self.checkBuiltinProgressSync then self:checkBuiltinProgressSync() end
@@ -126,6 +133,7 @@ function SetupFlow:connectWith(config, how, on_done)
     self.settings.password = config.password
     self.settings.library_enabled = true
     self.settings.welcome_dismissed = nil
+    self:signInAccepted()
     Setup.applyPluginDefaults(self.settings)
     G_reader_settings:saveSetting(self.settings_key, self.settings)
     self:registerEvents()
@@ -206,10 +214,34 @@ function SetupFlow:maybeWelcome()
     self:showConnectChoices()
 end
 
-function SetupFlow:showConnectChoices()
+-- The server answered 401 to the sign-in this device has: it was copied from
+-- the old cwasync plugin, or the password was changed or removed since. Trying
+-- again won't help, so say so once and offer to connect. It is only a
+-- question: the sign-in stays, in case the server was wrong.
+function SetupFlow:signInRefused()
+    if session.pairing or not self:isConfigured() then return end
+    session.refused = true
+    UIManager:nextTick(function() self:askAboutRefusedSignIn() end)
+end
+
+-- Not over an open book: the file browser asks when it is closed.
+function SetupFlow:askAboutRefusedSignIn()
+    if not session.refused or session.refusal_asked then return end
+    if self.ui and self.ui.document then return end
+    session.refusal_asked = true
+    self:showConnectChoices(T(_("%1 did not accept this device's sign-in, so nothing is syncing.\n\nConnect again:"),
+        hostOf(self.settings.server)))
+end
+
+-- A sign-in worked, so a later refusal is news again.
+function SetupFlow:signInAccepted()
+    session.refused, session.refusal_asked = false, false
+end
+
+function SetupFlow:showConnectChoices(refused)
     local dialog
     dialog = ButtonDialog:new{
-        title = _("Read your CWNG library on this device.\n\nChoose how to connect:"),
+        title = refused or _("Read your CWNG library on this device.\n\nChoose how to connect:"),
         title_align = "center",
         buttons = {
             {{
@@ -223,23 +255,17 @@ function SetupFlow:showConnectChoices()
                 text = _("Sign in with username and password"),
                 callback = function()
                     UIManager:close(dialog)
-                    self:askServer(function(server, secure)
+                    self:askServer(function(server)
                         self:login(nil, function(username, password)
-                            local function signIn(address, fallback)
-                                self:connectWith({ server = address, username = username, password = password },
-                                    "sign-in", function(ok, why)
-                                        if ok then return end
-                                        if why == "unreachable" and fallback then
-                                            return signIn(fallback)
-                                        end
-                                        UIManager:show(InfoMessage:new{
-                                            text = why == "rejected"
-                                                and _("That username or password was not accepted. Try again from Tools ▸ CWNG library ▸ Connect this device.")
-                                                or T(_("Could not reach %1. Check the address and that this device is on Wi-Fi."), hostOf(server)),
-                                        })
-                                    end)
-                            end
-                            signIn(server, secure)
+                            self:connectWith({ server = server, username = username, password = password },
+                                "sign-in", function(ok, why)
+                                    if ok then return end
+                                    UIManager:show(InfoMessage:new{
+                                        text = why == "rejected"
+                                            and _("That username or password was not accepted. Try again from Tools ▸ CWNG library ▸ Connect this device.")
+                                            or T(_("Could not reach %1. Check the address and that this device is on Wi-Fi."), hostOf(server)),
+                                    })
+                                end)
                         end)
                     end)
                 end,
@@ -248,13 +274,13 @@ function SetupFlow:showConnectChoices()
                 text = _("Not now"),
                 callback = function() UIManager:close(dialog) end,
             }},
-            {{
+            not refused and {{
                 text = _("Don't ask again"),
                 callback = function()
                     UIManager:close(dialog)
                     self.settings.welcome_dismissed = true
                 end,
-            }},
+            }} or nil,
         },
     }
     UIManager:show(dialog)
@@ -265,10 +291,8 @@ function SetupFlow:askServer(continue)
     local dialog
     dialog = InputDialog:new{
         title = _("Your CWNG address"),
-        description = _("The address you open CWNG at in a browser, for example books.example.com or 192.168.1.20:8083."),
-        -- A known address is offered, not assumed: it may be the one that just
-        -- failed. Without the http:// guessed for it, so https is tried again.
-        input = (self.settings.server or ""):gsub("^http://", ""),
+        description = _("The address you open CWNG at in a browser, for example books.example.com or explicitly http://192.168.1.20:8083 for plain HTTP."),
+        input = self.last_typed_server or self.settings.server or "",
         input_hint = "books.example.com",
         buttons = {{
             {
@@ -291,8 +315,8 @@ function SetupFlow:askServer(continue)
                     end
                     if self.settings.server ~= server and self.restoreSleepScreen and not self:restoreSleepScreen() then return end
                     UIManager:close(dialog)
-                    self.settings.server = server
-                    continue(server, Setup.secureAlternative(typed))
+                    self.last_typed_server = typed
+                    continue(server)
                 end,
             },
         }},
@@ -312,13 +336,11 @@ end
 function SetupFlow:startPairing()
     if session.pairing then return end
     NetworkMgr:runWhenConnected(function()
-        self:askServer(function(server, secure) self:requestPairing(server, secure) end)
+        self:askServer(function(server) self:requestPairing(server) end)
     end)
 end
 
--- `secure`: the https address to try if `server`, guessed as http, fails.
--- `http_failure`: why that http attempt failed, when this is the https one.
-function SetupFlow:requestPairing(server, secure, http_failure)
+function SetupFlow:requestPairing(server)
     local client = newClient(self, server)
     local pairing = { server = server }
     session.pairing = pairing
@@ -335,13 +357,7 @@ function SetupFlow:requestPairing(server, secure, http_failure)
             elseif status == 404 or status == 405 then
                 text = T(_("%1 did not accept a pairing request. If that is your CWNG address, it may be too old to pair by code: choose Sign in with username and password instead."),
                     hostOf(server))
-            elseif secure then
-                logger.info("CWNGSync: pairing over http failed, trying https:", hostOf(server), reason)
-                return self:requestPairing(secure, nil, reason)
             else
-                -- A plain http server answers https with garbage; then the
-                -- http attempt's failure is the one that says what is wrong.
-                if http_failure and CWNGSyncClient.notHttps(reason) then reason = http_failure end
                 text = T(_("Could not start pairing with %1: %2\n\nCheck the address, and that KOReader sync is switched on in CWNG's settings."),
                     hostOf(server), CWNGSyncClient.plainReason(reason))
             end
@@ -416,6 +432,7 @@ function SetupFlow:disconnect()
         UIManager:show(InfoMessage:new{ text = _("Could not restore your previous sleep screen. Try again."), timeout = 5 })
         return false
     end
+    self:prepareConnectionChange()
     self.settings.password = nil
     self.settings.username = nil
     G_reader_settings:saveSetting(self.settings_key, self.settings)

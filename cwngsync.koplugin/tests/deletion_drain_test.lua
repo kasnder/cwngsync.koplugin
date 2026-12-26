@@ -82,6 +82,10 @@ local function newHarness(options)
     function client.claim_deletion(_, _user, _password, _model, _device_id, callback)
         observed.claims = observed.claims + 1
         blockingRequest()
+        if options.hold then
+            options.held, options.hold = callback, nil
+            return
+        end
         assert(observed.claims <= 200, "deletion claims did not terminate")
         local chosen
         for _, row in ipairs(rows) do
@@ -116,8 +120,10 @@ local function newHarness(options)
         tostring = tostring,
         pcall = pcall,
         table = table,
+        os = os,
         ensureServerConfigured = function(server) return server ~= nil end,
         NetworkMgr = { willRerunWhenOnline = function() return false end },
+        Reach = { tryNow = function() end },
         logger = { dbg = function() end, info = function() end, warn = function() end },
         lfs = { attributes = function() return {} end },
         util = { removeFile = function() end },
@@ -144,6 +150,7 @@ local function newHarness(options)
     local CWNGSync = loadProductionFunction(env)
     local plugin = setmetatable({
         settings = { username = "reader", password = "secret", server = "https://cwng.test" },
+        stillConcerned = function() return function() return true end end,
         device_id = "device-1",
         path = "/plugins/cwngsync.koplugin",
     }, { __index = CWNGSync })
@@ -175,6 +182,20 @@ do
     -- One claim and its acknowledgement per step, then the reader gets a turn.
     assertEqual(observed.most_requests_without_input, 2,
         "the drain lets input through between deletions")
+end
+
+-- Requests no longer hold KOReader up, so opening a book and a reconnect can
+-- both start a run. The server would hand both the same deletion.
+do
+    local options = { paths = { "a.epub" }, hold = true }
+    local sync, observed = newHarness(options)
+    sync()
+    sync()
+    assertEqual(observed.claims, 1, "a second run does not start while one is under way")
+    options.held(true, { deletion = nil })
+    assertEqual(observed.collections, 1, "the first run ends as usual")
+    sync()
+    assertEqual(#observed.acks, 1, "and the next sync runs again")
 end
 
 -- An empty queue still reaches the collection step, exactly once.

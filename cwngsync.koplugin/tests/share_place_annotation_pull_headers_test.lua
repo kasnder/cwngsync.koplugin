@@ -108,7 +108,7 @@ end
 local function testHighlightSyncPullsAsThisDevice()
     local pulled
     local Client = {
-        pull_annotations = function(_, ...) pulled = table.pack(...) end,
+        pull_annotations = function(_, ...) pulled = { n = select("#", ...), ... } end,
     }
     Client.new = function(_, o) return setmetatable(o or {}, { __index = Client }) end
     local env = setmetatable({
@@ -129,6 +129,8 @@ local function testHighlightSyncPullsAsThisDevice()
         device_id = "raw-device-1",
         path = ".",
         hasCurrentDocument = function() return true end,
+        getCurrentDocumentFile = function() return "/books/book.epub" end,
+        stillConcerned = function() return function() return true end end,
         getDocumentDigest = function() return "0123abcd" end,
     }, { __index = CWNGSync })
 

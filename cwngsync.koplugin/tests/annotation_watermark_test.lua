@@ -80,7 +80,7 @@ local function newReader()
     return ui
 end
 
-local function newHarness(push_succeeds, own_highlights)
+local function newHarness(push_succeeds, own_highlights, plugin_closes)
     local CWNGSync, key = mainFunctions({
         "readAnnotationWatermark", "saveAnnotationWatermark", "addToAnnotationWatermark", "syncAnnotations",
     })
@@ -89,6 +89,7 @@ local function newHarness(push_succeeds, own_highlights)
     local server = { { annotation_id = "web-1", highlighted_text = WORDS, start_xpointer = START,
         end_xpointer = END, hidden = false, last_synced = "2026-09-23T23:00:00+00:00", color = "green" } }
     local pushes = {}
+    local plugin
     local client = {
         pull_annotations = function(_, user, password, document, device, device_id, callback)
             -- PR 5: the pull names this device so the server serves only its own highlights.
@@ -96,19 +97,25 @@ local function newHarness(push_succeeds, own_highlights)
                 "pull for this reader and book")
             assert(device == "Kindle" and device_id == "this-kindle", "pull names this device")
             assert(type(callback) == "function", "callback is the last argument")
+            if plugin_closes == "after the pull" then plugin.closed = true end
             callback(true, { annotations = server })
         end,
         push_annotations = function(_, _, _, _, list, deleted, device, device_id, callback)
             pushes[#pushes + 1] = { list = list, deleted = deleted, device = device, device_id = device_id }
+            if plugin_closes == "after the push" then plugin.closed = true end
             callback(push_succeeds, {}, push_succeeds and nil or "offline")
         end,
     }
-    local plugin = setmetatable({
+    plugin = setmetatable({
         ui = ui,
         settings = { sync_annotations = true, username = "reader", password = "app", server = "http://books" },
         path = ".",
         device_id = "this-kindle",
         hasCurrentDocument = function() return true end,
+        stillConcerned = function(self, file)
+            return function() return file == nil or not self.closed end
+        end,
+        saveBookSetting = function(self, file, name, value) self.noted = { file, name, value } end,
         getDocumentDigest = function() return "digest" end,
         getCurrentDocumentFile = function() return "/books/book.epub" end,
         refreshLibraryViews = function() end,
@@ -134,7 +141,7 @@ local function newHarness(push_succeeds, own_highlights)
         end
     end
     local function done() require = real_require end
-    return { ui = ui, open = open, done = done, pushes = pushes, key = key }
+    return { ui = ui, open = open, done = done, pushes = pushes, key = key, plugin = plugin }
 end
 
 local function deleteOnDevice(ui, id)
@@ -199,6 +206,24 @@ local function testTheServerIsToldWhichDeviceMadeAHighlight()
     assertEqual(push.device, "Kindle", "and its model")
 end
 
+-- KOReader stays usable while the server is asked, so the book can be closed.
+local function testAnAnswerForAClosedBook()
+    local own = { page = "/body/DocFragment[5]/body/p[2]/text().0", pos0 = "/body/DocFragment[5]/body/p[2]/text().0",
+        pos1 = "/body/DocFragment[5]/body/p[2]/text().9", text = "Mine here", datetime = "2026-09-20 10:00:00",
+        drawer = "lighten", color = "yellow" }
+    local h = newHarness(true, { own }, "after the pull")
+    h.open()
+    h.done()
+    assertEqual(#h.ui.annotation.annotations .. "/" .. #h.pushes, "1/0", "nothing is drawn or sent after closing")
+    h = newHarness(true, { own }, "after the push")
+    h.open()
+    h.done()
+    assertEqual(#h.ui.settings[h.key], 1, "the reader is not told what was sent once the book is closed")
+    assertEqual(h.plugin.noted and h.plugin.noted[1], "/books/book.epub", "what was sent is noted in its file")
+    assertEqual(#h.plugin.noted[3], 2, "the server's highlight and the reader's own")
+end
+
+testAnAnswerForAClosedBook()
 testAServerHighlightDeletedHereBeforeAnyPushStaysDeleted()
 testADeletionSurvivesAPushThatFailed()
 testItStaysDeletedWhenTheReaderHasHighlightsOfTheirOwn()
