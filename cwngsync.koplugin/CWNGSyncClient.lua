@@ -1,3 +1,5 @@
+local Background = require("cwng_background")
+local Fetch = require("cwng_fetch")
 local Reach = require("server_reach")
 local UIManager = require("ui/uimanager")
 local logger = require("logger")
@@ -13,6 +15,8 @@ local ANNOTATION_TIMEOUTS = { 5, 15 }
 -- A full library observation hashes local files before this call; the wire
 -- payload itself can also be larger than progress or annotation traffic.
 local INVENTORY_TIMEOUTS = { 10, 30 }
+
+local unpack = table.unpack or unpack -- luacheck: ignore
 
 -- The plugin sets plugin_version and on_sign_in_refused when it starts.
 local CWNGSyncClient = {
@@ -531,62 +535,85 @@ local function responseHeader(headers, wanted)
             return value
         end
     end
+    return nil -- not nothing: tonumber() refuses that
 end
 
--- Book bytes intentionally use LuaSocket's file sink instead of Spore's JSON
--- middleware: the latter buffers the complete body in memory. Claim and
--- completion still travel through Spore and its double-declared wire contract.
-function CWNGSyncClient:download_delivery(
-        username, password, device, device_id, delivery, local_path)
-    -- Load the byte-stream stack only on the delivery path. KOReader ships
-    -- these modules; the plugin's pure host-Lua contract tests deliberately
-    -- stub only the JSON/Spore path and must remain runnable without LuaSocket.
-    local http = require("socket.http")
-    local ltn12 = require("ltn12")
+-- Files being written now, by path. Downloads can overlap once they run
+-- outside KOReader's process, and two must not write the same file.
+local writing = {}
+CWNGSyncClient.ALREADY_DOWNLOADING = "already being downloaded"
+
+local function downloadHeaders(username, password, device, device_id, extra)
     local mime = require("mime")
-    local socket = require("socket")
-    if type(delivery) ~= "table" or type(delivery.download_path) ~= "string"
-            or type(delivery.claim_token) ~= "string" then
-        return false, nil, nil, "invalid delivery response"
-    end
-    local handle, open_error = io.open(local_path, "wb")
-    if not handle then
-        return false, nil, nil, open_error or "could not open temporary file"
-    end
+    local headers = {
+        ["Accept-Encoding"] = "identity",
+        ["Authorization"] = "Basic " .. mime.b64(username .. ":" .. password):gsub("%s", ""),
+        ["X-CWNG-Device-ID"] = device_id,
+        ["X-CWNG-Device-Name"] = device,
+    }
+    for name, value in pairs(extra or {}) do headers[name] = value end
+    return headers
+end
 
-    socketutil:set_timeout(socketutil.FILE_BLOCK_TIMEOUT, socketutil.FILE_TOTAL_TIMEOUT)
-    local credentials = mime.b64(username .. ":" .. password):gsub("%s", "")
-    local ok, code, headers, status = pcall(function()
-        return socket.skip(1, http.request {
-            url = self.service_url .. delivery.download_path,
-            method = "GET",
-            headers = {
-                ["Accept-Encoding"] = "identity",
-                ["Authorization"] = "Basic " .. credentials,
-                ["X-CWNG-Device-ID"] = device_id,
-                ["X-CWNG-Device-Name"] = device,
-                ["X-CWNG-Claim-Token"] = delivery.claim_token,
-            },
-            sink = ltn12.sink.file(handle),
-        })
-    end)
-    -- LuaSocket normally closes this through the sink's end-of-stream call.
-    -- A transport exception can bypass that callback, so close defensively.
-    pcall(handle.close, handle)
-    socketutil:reset_timeout()
-
-    if not ok then
+-- What Fetch.toFile returned, as this client's downloads report it.
+local function downloadOutcome(local_path, fetched, code, headers, status)
+    if not fetched then
         os.remove(local_path)
         return false, nil, nil, describeFailure(code)
     end
     if code ~= 200 then
         os.remove(local_path)
-        return false, nil, nil, status or ("HTTP " .. tostring(code))
+        return false, nil, nil, status or ("HTTP " .. tostring(code)), tonumber(code)
     end
     return true,
         tonumber(responseHeader(headers, "content-length")),
         responseHeader(headers, "x-cwng-checksum"),
         nil
+end
+
+local function fetchJob(files, timeouts, stop_after)
+    return { job = "fetch", spec = {
+        files = files,
+        block = timeouts[1],
+        total = timeouts[2],
+        user_agent = require("socket.http").USERAGENT,
+        stop_after = stop_after,
+    } }
+end
+
+-- Book bytes intentionally use LuaSocket's file sink instead of Spore's JSON
+-- middleware: the latter buffers the complete body in memory. Claim and
+-- completion still travel through Spore and its double-declared wire contract.
+--
+-- Inside Background.run KOReader stays usable meanwhile, where the device
+-- allows it; otherwise this blocks until the file is here.
+local function download(file, timeouts)
+    if writing[file.path] then return false, nil, nil, CWNGSyncClient.ALREADY_DOWNLOADING end
+    writing[file.path] = true
+    local asked, results, reason = Background.request(fetchJob({ file }, timeouts))
+    writing[file.path] = nil
+    if asked then
+        if not results then return downloadOutcome(file.path, false, reason) end
+        return downloadOutcome(file.path, unpack(results[1], 1, results[1].n))
+    end
+    socketutil:set_timeout(timeouts[1], timeouts[2])
+    local fetched, code, headers, status = Fetch.toFile(file)
+    socketutil:reset_timeout()
+    return downloadOutcome(file.path, fetched, code, headers, status)
+end
+
+function CWNGSyncClient:download_delivery(
+        username, password, device, device_id, delivery, local_path)
+    if type(delivery) ~= "table" or type(delivery.download_path) ~= "string"
+            or type(delivery.claim_token) ~= "string" then
+        return false, nil, nil, "invalid delivery response"
+    end
+    return download({
+        url = self.service_url .. delivery.download_path,
+        path = local_path,
+        headers = downloadHeaders(username, password, device, device_id,
+            { ["X-CWNG-Claim-Token"] = delivery.claim_token }),
+    }, { socketutil.FILE_BLOCK_TIMEOUT, socketutil.FILE_TOTAL_TIMEOUT })
 end
 
 -- The library manifest: which books this device should show, one page at a
@@ -664,53 +691,60 @@ function CWNGSyncClient:pair_poll(device_code, callback)
 end
 
 -- Stream one library file (a placeholder or the real book) to `local_path`.
--- Synchronous on purpose: callers either run it between UI ticks one file at a
--- time, or while the reader is waiting for the book it just tapped. Returns
--- ok, content_length, checksum, reason, and the HTTP status when the server
--- answered with an error.
+-- Returns ok, content_length, checksum, reason, and the HTTP status when the
+-- server answered with an error.
 function CWNGSyncClient:download_file(
         username, password, device, device_id, url_path, local_path, timeouts)
-    local http = require("socket.http")
-    local ltn12 = require("ltn12")
-    local mime = require("mime")
-    local socket = require("socket")
     if type(url_path) ~= "string" or url_path:sub(1, 1) ~= "/" then
         return false, nil, nil, "invalid download path"
     end
-    local handle, open_error = io.open(local_path, "wb")
-    if not handle then
-        return false, nil, nil, open_error or "could not open temporary file"
+    local ahead = self.fetched_ahead and self.fetched_ahead[local_path]
+    if ahead then
+        self.fetched_ahead[local_path] = nil
+        writing[local_path] = nil
+        return downloadOutcome(local_path, unpack(ahead, 1, ahead.n))
     end
-    timeouts = timeouts or { socketutil.FILE_BLOCK_TIMEOUT, socketutil.FILE_TOTAL_TIMEOUT }
-    socketutil:set_timeout(timeouts[1], timeouts[2])
-    local credentials = mime.b64(username .. ":" .. password):gsub("%s", "")
-    local ok, code, headers, status = pcall(function()
-        return socket.skip(1, http.request {
-            url = self.service_url .. url_path,
-            method = "GET",
-            headers = {
-                ["Accept-Encoding"] = "identity",
-                ["Authorization"] = "Basic " .. credentials,
-                ["X-CWNG-Device-ID"] = device_id,
-                ["X-CWNG-Device-Name"] = device,
-            },
-            sink = ltn12.sink.file(handle),
-        })
-    end)
-    pcall(handle.close, handle)
-    socketutil:reset_timeout()
-    if not ok then
-        os.remove(local_path)
-        return false, nil, nil, describeFailure(code)
+    return download({
+        url = self.service_url .. url_path,
+        path = local_path,
+        headers = downloadHeaders(username, password, device, device_id),
+    }, timeouts or { socketutil.FILE_BLOCK_TIMEOUT, socketutil.FILE_TOTAL_TIMEOUT })
+end
+
+-- Fetches several small files, { url_path, path } each, in one background
+-- process; download_file then finds each of them here. Does nothing where no
+-- such process can be started. Whatever is not asked for in the end has to go
+-- with drop_fetched().
+function CWNGSyncClient:fetch_ahead(username, password, device, device_id, files, timeouts, stop_after)
+    if not Background.available() then return end
+    local headers = downloadHeaders(username, password, device, device_id)
+    local list = {}
+    for _, file in ipairs(files) do
+        if not writing[file.path] then
+            writing[file.path] = true
+            list[#list + 1] = { url = self.service_url .. file.url_path, path = file.path, headers = headers }
+        end
     end
-    if code ~= 200 then
-        os.remove(local_path)
-        return false, nil, nil, status or ("HTTP " .. tostring(code)), tonumber(code)
+    if #list == 0 then return end
+    local asked, results = Background.request(fetchJob(list, timeouts, stop_after))
+    self.fetched_ahead = self.fetched_ahead or {}
+    for i, file in ipairs(list) do
+        local result = asked and results and results[i]
+        if result then
+            self.fetched_ahead[file.path] = result
+        else
+            writing[file.path] = nil
+            os.remove(file.path)
+        end
     end
-    return true,
-        tonumber(responseHeader(headers, "content-length")),
-        responseHeader(headers, "x-cwng-checksum"),
-        nil
+end
+
+function CWNGSyncClient:drop_fetched()
+    for path in pairs(self.fetched_ahead or {}) do
+        os.remove(path)
+        writing[path] = nil
+    end
+    self.fetched_ahead = nil
 end
 
 -- Sleep screens use a conditional, same-server transport. Redirects are

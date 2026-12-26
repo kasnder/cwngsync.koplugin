@@ -10,6 +10,7 @@ Two paths matter to the reader:
                     opens that instead, from anywhere KOReader opens a book.
 ]]
 
+local Background = require("cwng_background")
 local BookList = require("ui/widget/booklist")
 local DataStorage = require("datastorage")
 local Device = require("device")
@@ -57,6 +58,9 @@ local DESCRIPTION_TIMEOUTS = { 2, 4 }
 -- the sync stops rather than waiting out every remaining book's timeouts.
 local DOWNLOADING_OPS = { create_placeholder = true, refresh_placeholder = true }
 local STOP_AFTER_FAILED_DOWNLOADS = 3
+-- Covers fetched by one background process: starting one takes longer than a
+-- cover does.
+local COVERS_PER_FETCH = 8
 -- Without Turbo a request holds KOReader's screen until it ends, and on a
 -- weak network a list page took the whole 30 seconds it was allowed, long
 -- enough for Android to report KOReader as not responding (#2329). Nobody is
@@ -497,11 +501,19 @@ function Runtime:writeBookStatus(path, book, kind)
     return true
 end
 
+local function placeholderUrl(book)
+    return "/syncs/library/books/" .. book.book_id .. "/placeholder"
+end
+
 function Runtime:fetchPlaceholder(client, book, path, timeouts)
     local temp = path .. ".cwngsync.part"
     local ok, _length, _checksum, reason, status = client:download_file(
         self.settings.username, self.settings.password, Device.model, self.device_id,
-        "/syncs/library/books/" .. book.book_id .. "/placeholder", temp, timeouts or PLACEHOLDER_TIMEOUTS)
+        placeholderUrl(book), temp, timeouts or PLACEHOLDER_TIMEOUTS)
+    if not ok and reason == require("CWNGSyncClient").ALREADY_DOWNLOADING then
+        -- The reader tapped this cover: the book itself is on its way.
+        return false, nil, "changed"
+    end
     if not ok then
         logger.warn("CWNGSync: placeholder download failed", book.book_id, reason)
         -- A book the server refuses is that book's; no answer is the server's.
@@ -1076,12 +1088,34 @@ function Runtime:applyLibraryManifest(books, revision, token, opts, done, shelve
         showProgress(T(_("Adding %1 books to your library…"), adding))
     end
 
+    -- Fetches the covers of the next steps together, without holding the
+    -- screen where the device allows it. performLibraryAction then finds them.
+    local fetched_to = 0
+    local function fetchCoversFrom(first)
+        if first <= fetched_to or not client.fetch_ahead then return end
+        local files = {}
+        for i = first, math.min(first + COVERS_PER_FETCH - 1, #actions) do
+            local action = actions[i]
+            if not DOWNLOADING_OPS[action.op] then break end
+            fetched_to = i
+            if stillAsPlanned(self, action) then
+                files[#files + 1] = { url_path = placeholderUrl(action.book), path = action.path .. ".cwngsync.part" }
+            end
+        end
+        client:fetch_ahead(self.settings.username, self.settings.password, Device.model, self.device_id,
+            files, timeouts or PLACEHOLDER_TIMEOUTS, stop_after)
+    end
+    local function dropCovers()
+        if client.drop_fetched then client:drop_fetched() end
+    end
+
     local index = 0
     local succeeded, failed, failed_downloads_in_a_row = 0, 0, 0
     local unsaved, quick_steps = 0, 0
     -- The list is recorded as applied either way: the next sync plans against
     -- it again, so whatever did not happen now happens then.
     local function finish(ok, summary)
+        dropCovers()
         state.revision = revision
         state.manifest = books
         state.shelves = shelves
@@ -1096,7 +1130,7 @@ function Runtime:applyLibraryManifest(books, revision, token, opts, done, shelve
     end
     local step
     local function stepOnce()
-        if shared.running ~= token then return end
+        if shared.running ~= token then return dropCovers() end
         index = index + 1
         local action = actions[index]
         if not action then
@@ -1108,6 +1142,10 @@ function Runtime:applyLibraryManifest(books, revision, token, opts, done, shelve
             logger.warn("CWNGSync: library sync stopped, the network went away after", index - 1, "steps")
             finish(false, _("the network went away; the rest comes on the next sync"))
             return
+        end
+        if downloads then
+            fetchCoversFrom(index)
+            if shared.running ~= token then return dropCovers() end
         end
         local ok_call, ok, info, why = pcall(self.performLibraryAction, self, client, action, timeouts)
         ok = ok_call and ok
@@ -1162,11 +1200,14 @@ function Runtime:applyLibraryManifest(books, revision, token, opts, done, shelve
     -- As with the list's callback: an error in a step ends the sync rather
     -- than leaving it marked as running for good.
     step = function()
-        local ran, err = pcall(stepOnce)
-        if not ran then
-            logger.warn("CWNGSync: library sync failed", err)
-            done(false, _("something went wrong while updating the library"))
-        end
+        Background.run(function()
+            local ran, err = pcall(stepOnce)
+            if not ran then
+                logger.warn("CWNGSync: library sync failed", err)
+                dropCovers()
+                done(false, _("something went wrong while updating the library"))
+            end
+        end)
     end
     step()
 end
@@ -1356,6 +1397,9 @@ function Runtime:syncLibrary(opts)
     fetch(nil)
 end
 
+-- Library books being downloaded, by the path of their cover.
+local downloading = {}
+
 -- Gives a book that just arrived the library's description, when its file has
 -- none (#3232). Without an answer, or from a server older than v4.1.90, the
 -- book simply stays without one.
@@ -1367,6 +1411,11 @@ function Runtime:describeBook(client, book_id, path)
             self.settings.username, self.settings.password, Device.model, self.device_id,
             "/syncs/library/books/" .. book_id .. "/description", temp, DESCRIPTION_TIMEOUTS)
         if not ok then return nil end
+        -- Opened meanwhile: KOReader now holds the book's details itself.
+        if openDocumentPath() == path then
+            os.remove(temp)
+            return nil
+        end
         local file = io.open(temp, "rb")
         local body = file and file:read("*a")
         if file then file:close() end
@@ -1377,12 +1426,22 @@ function Runtime:describeBook(client, book_id, path)
 end
 
 -- Download the real book over its placeholder, or into the reader's own folder
--- for books, where it replaces no file of theirs. Synchronous: the reader
--- tapped this book and is waiting for it. Returns true and where the book is,
--- or false and the reason. `later` leaves redrawing the library to the caller,
--- which downloads several: each redraw restarts KOReader's cover extraction,
--- and one started per book left the earlier books without a cover.
+-- for books, where it replaces no file of theirs. Called inside
+-- Background.run, KOReader stays usable meanwhile where the device allows it.
+-- Returns true and where the book is, or false and the reason. `later` leaves
+-- redrawing the library to the caller, which downloads several: each redraw
+-- restarts KOReader's cover extraction, and one started per book left the
+-- earlier books without a cover.
 function Runtime:downloadLibraryBook(book_id, cover, title, later)
+    if downloading[cover] then return false, _("this book is already being downloaded") end
+    downloading[cover] = true
+    local ran, ok, result = pcall(self.fetchLibraryBook, self, book_id, cover, title, later)
+    downloading[cover] = nil
+    if not ran then error(ok, 0) end
+    return ok, result
+end
+
+function Runtime:fetchLibraryBook(book_id, cover, title, later)
     Reach.tryNow()
     local client = self:newSyncClient()
     local path = cover
@@ -1392,10 +1451,21 @@ function Runtime:downloadLibraryBook(book_id, cover, title, later)
         path = Library.join(folder, cover:match("[^/]+$"))
     end
     local temp = path .. ".cwngsync.part"
+    local server, username = self.settings.server, self.settings.username
     local ok, length, checksum, reason = client:download_file(
         self.settings.username, self.settings.password, Device.model, self.device_id,
         "/syncs/library/books/" .. book_id .. "/file", temp)
     if not ok then return false, reason end
+    -- KOReader may have been in use meanwhile.
+    if self.settings.server ~= server or self.settings.username ~= username or self:getBooksFolder() ~= folder then
+        os.remove(temp)
+        return false, _("the library is being updated. Try again in a moment")
+    end
+    if openDocumentPath() == path then
+        -- The book also came another way, and is being read.
+        os.remove(temp)
+        return true, path
+    end
     local a = lfs.attributes(temp)
     if not a or (length and a.size ~= length) then
         os.remove(temp)
@@ -1517,11 +1587,12 @@ function Runtime:downloadLibraryBooks(books, on_done)
         end
         if on_done then on_done(downloaded, failed, not_tried) end
     end
-    local function step()
+    local step
+    local function stepOnce()
         i = i + 1
         local book = books[i]
         if not book then return finish(0) end
-        if #self:libraryPlaceholdersIn({ book.path }) == 0 then
+        if downloading[book.path] or #self:libraryPlaceholdersIn({ book.path }) == 0 then
             return UIManager:scheduleIn(STEP_PAUSE_SECONDS, step)
         end
         showProgress(T(_("Downloading %1 of %2: %3"), i, #books, book.title))
@@ -1537,6 +1608,7 @@ function Runtime:downloadLibraryBooks(books, on_done)
         end
         UIManager:scheduleIn(STEP_PAUSE_SECONDS, step)
     end
+    step = function() Background.run(stepOnce) end
     NetworkMgr:runWhenConnected(step)
 end
 
@@ -1591,6 +1663,15 @@ function Runtime:installSelectionHook()
     end
 end
 
+local function readerInstance()
+    local ReaderUI = package.loaded["apps/reader/readerui"]
+    return ReaderUI and ReaderUI.instance
+end
+
+local function runWhenConnected(fn)
+    NetworkMgr:runWhenConnected(function() Background.run(fn) end)
+end
+
 -- Called in place of opening `file`. Returns true when `file` is a cloud book
 -- and this function took over (it opens the real book itself once it is here).
 function Runtime:openLibraryPlaceholder(file, open_real)
@@ -1604,13 +1685,21 @@ function Runtime:openLibraryPlaceholder(file, open_real)
         return false
     end
     local title = manifestTitle(state, book_id, file)
-    NetworkMgr:runWhenConnected(function()
+    if downloading[file] then
+        UIManager:show(InfoMessage:new{ text = T(_("Downloading %1…"), title), timeout = 2 })
+        return true
+    end
+    runWhenConnected(function()
         local message = InfoMessage:new{ text = T(_("Downloading %1…"), title) }
         UIManager:show(message)
         UIManager:forceRePaint()
+        local reader_before = readerInstance()
         local ok, result = self:downloadLibraryBook(book_id, file, title)
         UIManager:close(message)
-        if ok then
+        if ok and readerInstance() ~= reader_before then
+            -- The reader opened another book meanwhile; do not take it away.
+            UIManager:show(InfoMessage:new{ text = T(_("%1 is downloaded."), title), timeout = 3 })
+        elseif ok then
             open_real(result)
             -- With auto sync on, opening the book reports the inventory already.
             if not self.settings.auto_sync then
@@ -1683,13 +1772,15 @@ function Runtime:rescueOpenedPlaceholder()
     local ui = self.ui
     UIManager:nextTick(function()
         ui:onClose()
-        NetworkMgr:runWhenConnected(function()
+        runWhenConnected(function()
             local message = InfoMessage:new{ text = T(_("Downloading %1…"), title) }
             UIManager:show(message)
             UIManager:forceRePaint()
             local ok, result = self:downloadLibraryBook(book_id, file, title)
             UIManager:close(message)
-            if ok then
+            if ok and readerInstance() then
+                UIManager:show(InfoMessage:new{ text = T(_("%1 is downloaded."), title), timeout = 3 })
+            elseif ok then
                 local ReaderUI = require("apps/reader/readerui")
                 local original = ReaderUI._cwngsync_original_showReader or ReaderUI.showReader
                 original(ReaderUI, result)

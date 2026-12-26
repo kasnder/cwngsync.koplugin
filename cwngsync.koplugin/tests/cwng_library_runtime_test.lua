@@ -1528,6 +1528,93 @@ local function testABookThatArrivesMeanwhileIsNotDownloadedAgain()
     d.close()
 end
 
+-- #3096: a download no longer holds the screen, so anything can happen before
+-- it is done. `device.answer()` lets the one that is waiting finish.
+local function whileDownloading(d)
+    local background = package.loaded.cwng_background
+    local run, waiting = background.run, {}
+    background.run = function(fn, ...) assert(coroutine.resume(coroutine.create(fn), ...)) end
+    package.loaded["ui/network/manager"].runWhenConnected = function(_, f) f() end
+    local client = d.runtime:newSyncClient()
+    local download = client.download_file
+    client.download_file = function(...)
+        waiting[#waiting + 1] = coroutine.running()
+        coroutine.yield()
+        return download(...)
+    end
+    d.waiting = waiting
+    function d.answer() assert(coroutine.resume(table.remove(waiting, 1))) end
+    function d.restore() background.run, client.download_file = run, download end
+end
+
+local function testKOReaderIsUsedDuringADownload()
+    local d = deviceWithBooksFolder()
+    d.settings.server, d.settings.auto_sync = "http://s", true
+    d.sync({ 1, 2, 3, 4 })
+    function d.runtime:isConfigured() return true end
+    -- The books' descriptions are not what this is about.
+    function d.runtime:describeBook() end
+    local function cover(id) return d.library .. "/" .. d.name(id) end
+    local opened = {}
+    local function tap(id)
+        return d.runtime:openLibraryPlaceholder(cover(id), function(path) opened[#opened + 1] = path end)
+    end
+    package.loaded["ui/uimanager"].forceRePaint = function() end
+    whileDownloading(d)
+
+    assertEqual(tap(1), true, "a tapped cover is taken over")
+    assertEqual(#opened .. "/" .. #d.waiting, "0/1", "and its book downloads")
+    assertEqual(tap(1), true, "a second tap is too")
+    assertEqual(#d.waiting, 1, "without a second download")
+    d.answer()
+    assertEqual(table.concat(opened, ","), cover(1), "the book opens, once")
+
+    tap(2)
+    reader.instance = { document = { file = "/other.epub" } }
+    d.answer()
+    assertEqual(#opened, 1, "a reader who opened another book meanwhile keeps it")
+    assertEqual(shown[#shown], "Title 2 is downloaded.", "and is told")
+    assertEqual(d.read(cover(2)), "book 2", "that the book is there")
+    reader.instance = nil
+
+    tap(3)
+    d.settings.username = "bob"
+    d.answer()
+    assertEqual(d.read(cover(3)), "cover 3", "a book of an account that has left is not installed")
+    assertEqual(d.read(cover(3) .. ".cwngsync.part"), nil, "nor left lying around")
+    assertEqual(#opened, 1, "or opened")
+    d.settings.username = "ann"
+    d.restore()
+    d.close()
+end
+
+local function testCoversComeSeveralAtATime()
+    local d = deviceWithBooksFolder()
+    local client, asked, dropped = d.runtime:newSyncClient(), {}, 0
+    local cancel = false
+    client.fetch_ahead = function(_, _, _, _, _, files)
+        asked[#asked + 1] = #files
+        if cancel then Runtime._shared.running = {} end
+    end
+    client.drop_fetched = function() dropped = dropped + 1 end
+    d.sync({ 1, 2, 3, 4, 5, 6, 7, 8, 9 })
+    assertEqual(table.concat(asked, ","), "8,1", "eight covers, then the rest")
+    assertEqual(d.holds(d.library):match("9:cover") ~= nil and dropped, 1, "all placed")
+    d.close()
+
+    d = deviceWithBooksFolder()
+    local other = d.runtime:newSyncClient()
+    other.fetch_ahead, other.drop_fetched = client.fetch_ahead, client.drop_fetched
+    cancel, dropped = true, 0
+    d.sync({ 1, 2 })
+    assertEqual(d.holds(d.library), "", "a sync that ended during the fetch places nothing")
+    assertEqual(dropped, 1, "and throws away what came")
+    Runtime._shared.running = nil
+    d.close()
+end
+
+testKOReaderIsUsedDuringADownload()
+testCoversComeSeveralAtATime()
 testSelectedCoversDownloadInOneGo()
 testABookThatArrivesMeanwhileIsNotDownloadedAgain()
 testBulkDownloadStopsWhenTheServerIsGone()
