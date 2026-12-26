@@ -12,6 +12,7 @@ for name, stub in pairs({
 }) do package.loaded[name] = stub end
 
 local clock, reachable, slow, requests, probes = 1000, true, false, 0, 0
+local no_answer = "timeout"
 os.time = function() return clock end
 package.loaded["socket"] = { tcp = function()
     return { settimeout = quiet, close = quiet, connect = function(_, host, port)
@@ -25,7 +26,7 @@ package.loaded["Spore"] = { new_from_spec = function()
     return setmetatable({ enable = quiet, reset_middlewares = quiet }, { __index = function()
         return function()
             requests = requests + 1
-            if not reachable or slow then error("common/Spore/Protocols.lua:85: timeout", 0) end
+            if not reachable or slow then error("common/Spore/Protocols.lua:85: " .. no_answer, 0) end
             return { status = 200, body = {} }
         end
     end })
@@ -88,5 +89,13 @@ for _ = 1, 8 do
 end
 slow = false
 expect(4, 4, 1, "a slow server is not shut out")
+
+-- Over https a wait that ran out is called something else.
+no_answer, slow = "wantread", true
+expect(0, 1, 0, "an https server that does not answer")
+expect(0, 0, 0, "and the requests after it are held back too")
+slow = false
+clock = clock + 6
+expect(4, 4, 1, "but not for long: it is there")
 
 print("server_unreachable_test.lua: passed")

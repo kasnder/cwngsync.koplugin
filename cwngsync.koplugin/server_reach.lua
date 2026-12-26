@@ -19,7 +19,14 @@ local WAITS = { 5, 15, 60, 300, 600 }
 local CONNECT_SECONDS = 2
 
 local PHRASES = { "timeout", "timed out", "refused", "unreachable", "no route", "host not found",
-    "name or service", "temporary failure in name", "host is down" }
+    "name or service", "temporary failure in name", "host is down", "wantread", "wantwrite" }
+
+-- What LuaSec says when an https server took the connection and then nothing
+-- came within the time allowed: it is there, and slow.
+local function slow(reason)
+    local lower = reason:lower()
+    return lower:find("wantread", 1, true) ~= nil or lower:find("wantwrite", 1, true) ~= nil
+end
 
 local servers = {}
 
@@ -85,6 +92,7 @@ local function note(url, answered, reason)
     if type(reason) == "table" then reason = reason.message or reason.error or reason.reason end
     if noAnswer(reason) then
         servers[url] = servers[url] or { failures = 0 }
+        if slow(reason) then servers[url].failures = 0 end
         wait(servers[url])
     end
 end
