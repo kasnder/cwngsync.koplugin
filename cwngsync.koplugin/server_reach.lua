@@ -17,6 +17,7 @@ local Reach = {}
 -- back, and the place read elsewhere is asked for again within 45 seconds.
 local WAITS = { 5, 15, 60, 300, 600 }
 local CONNECT_SECONDS = 2
+local PROBE_DEADLINE = 15
 
 local PHRASES = { "timeout", "timed out", "refused", "unreachable", "no route", "host not found",
     "name or service", "temporary failure in name", "host is down", "wantread", "wantwrite" }
@@ -55,16 +56,13 @@ local function portOpens(url)
     rest = rest:gsub("^.*@", "")
     local host = rest:match("^%[(.-)%]") or rest:match("^([^:]+)")
     local port = tonumber(rest:match(":(%d+)$")) or (scheme:lower() == "https" and 443 or 80)
-    local loaded, socket = pcall(require, "socket")
-    if not loaded or not host then return true end
-    -- IPv6 names need the family LuaSocket picks by itself only in connect().
-    local tcp = host:find(":", 1, true) and socket.tcp6 or socket.tcp
-    local connection = tcp and tcp()
-    if not connection then return true end
-    connection:settimeout(CONNECT_SECONDS)
-    local opened = connection:connect(host, port)
-    connection:close()
-    return opened ~= nil
+    if not host then return true end
+    -- Finding the name alone can take longer than those two seconds, so this
+    -- too goes outside KOReader's process when the request does.
+    local asked, opened = require("cwng_background").request(
+        { job = "probe", spec = { host = host, port = port, seconds = CONNECT_SECONDS } }, PROBE_DEADLINE)
+    if asked then return opened end
+    return require("cwng_fetch").opens(host, port, CONNECT_SECONDS)
 end
 
 -- Raises when a request should not go out.

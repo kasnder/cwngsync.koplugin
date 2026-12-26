@@ -1295,6 +1295,7 @@ function Runtime:syncLibrary(opts)
             UIManager:show(InfoMessage:new{ text = table.concat(told, "\n\n") })
         end
     end
+    local owner = self:accountOwner()
     local books = {}
     local shelves = {}
     local pages = 0
@@ -1352,6 +1353,10 @@ function Runtime:syncLibrary(opts)
             and state.revision or nil
         local function onPage(ok, body, reason)
                 if shared.running ~= token then return end
+                if self:accountOwner() ~= owner then
+                    done(false, "the account changed")
+                    return
+                end
                 if not ok or type(body) ~= "table" then
                     logger.warn("CWNGSync: library manifest failed", reason)
                     done(false, reason)

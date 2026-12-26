@@ -24,4 +24,19 @@ function Fetch.toFile(spec)
     return true, code, headers, status
 end
 
+-- Whether a connection to the port opens within `seconds`. True when that can't
+-- be tried.
+function Fetch.opens(host, port, seconds)
+    local loaded, socket = pcall(require, "socket")
+    if not loaded then return true end
+    -- IPv6 names need the family LuaSocket picks by itself only in connect().
+    local tcp = host:find(":", 1, true) and socket.tcp6 or socket.tcp
+    local connection = tcp and tcp()
+    if not connection then return true end
+    connection:settimeout(seconds)
+    local opened = connection:connect(host, port)
+    connection:close()
+    return opened ~= nil
+end
+
 return Fetch

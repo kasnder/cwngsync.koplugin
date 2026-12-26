@@ -157,6 +157,10 @@ local function newHarness(options)
         device_id = "device-id",
     }
     self_stub.collectDeliveries = CWNGSync.collectDeliveries
+    function self_stub:stillConcerned()
+        local username = self.settings.username
+        return function() return self.settings.username == username end
+    end
     function self_stub:reportInventory(_, _, callback)
         calls.inventory = calls.inventory + 1
         table.insert(pending.inventory, callback)
@@ -336,7 +340,18 @@ local function testABookThatFailsIsPassedOver()
     assertEqual(broken.calls.claims, 10, "a run in which everything fails gives up")
 end
 
+local function testAnotherAccountEndsTheRun()
+    local harness = newHarness()
+    harness.collect(false)
+    harness.pending.inventory[1](true, {})
+    harness.self.settings.username = "someone else"
+    harness.pending.claims[1](true, { delivery = { id = 1, claim_token = "t" } })
+    assertEqual(next(harness.calls.completions), nil, "nothing is installed for an account that left")
+    assertEqual(harness.self.delivery_collection_running, nil, "and the next run may start")
+end
+
 local tests = {
+    testAnotherAccountEndsTheRun,
     testTheWholeQueueIsCollectedUnlessABookIsOpen,
     testABookThatFailsIsPassedOver,
     testOverlappingExternalTriggerIsRejectedButContinuationsRun,

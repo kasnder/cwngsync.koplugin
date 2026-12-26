@@ -35,6 +35,7 @@ local Background = require("cwng_background")
 local Home = require("cwng_home")
 local Library = require("cwng_library")
 local LibraryRuntime = require("cwng_library_runtime")
+local Pending = require("cwng_pending")
 local Setup = require("cwng_setup")
 local SetupFlow = require("cwng_setup_flow")
 local ServerCapabilities = require("server_capabilities")
@@ -1410,6 +1411,8 @@ end
 
 -- Reports asked for while one is being made, or nil when none is.
 local inventory_waiting
+-- syncDeviceCapabilities' run under way, if any.
+local capabilities_run
 
 function CWNGSync:reportInventory(interactive, ensure_networking, on_complete)
     if interactive then Reach.tryNow() end
@@ -1440,12 +1443,18 @@ function CWNGSync:reportInventory(interactive, ensure_networking, on_complete)
         return
     end
     inventory_waiting = {}
-    Background.run(function()
-        local ran, err = pcall(self.sendInventory, self, interactive, on_complete)
-        local waiting = inventory_waiting
+    local function finished(...)
+        local waiting = inventory_waiting or {}
         inventory_waiting = nil
+        if on_complete then on_complete(...) end
         for _, report in ipairs(waiting) do report() end
-        if not ran then error(err, 0) end
+    end
+    Background.run(function()
+        local ran, err = pcall(self.sendInventory, self, interactive, finished)
+        if not ran then
+            logger.warn("CWNGSync: device inventory failed", err)
+            finished(false, nil, tostring(err))
+        end
     end)
 end
 
@@ -1468,15 +1477,14 @@ function CWNGSync:scanInventory()
 end
 
 function CWNGSync:sendInventory(interactive, on_complete)
-    local server, username, password = self.settings.server, self.settings.username, self.settings.password
+    local concerned = self:stillConcerned()
     local inventory, root_path, scan_error = self:scanInventory()
     if not inventory then
-        if on_complete then on_complete(false, nil, scan_error) end
+        on_complete(false, nil, scan_error)
         return
     end
-    -- KOReader may have been in use meanwhile.
-    if self.settings.server ~= server or self.settings.username ~= username or self.settings.password ~= password then
-        if on_complete then on_complete(false, nil, "the account changed") end
+    if not concerned() then
+        on_complete(false, nil, "the account changed")
         return
     end
     local free_space, total_space = self:getStorageSpace(root_path)
@@ -1506,7 +1514,7 @@ function CWNGSync:sendInventory(interactive, on_complete)
                         timeout = 4,
                     })
                 end
-                if on_complete then on_complete(true, body) end
+                on_complete(true, body)
             else
                 logger.warn("CWNGSync: device inventory report failed", reason or "unknown error")
                 if interactive then
@@ -1515,7 +1523,7 @@ function CWNGSync:sendInventory(interactive, on_complete)
                         timeout = 5,
                     })
                 end
-                if on_complete then on_complete(false, body, reason) end
+                on_complete(false, body, reason)
             end
         end)
 end
@@ -1562,6 +1570,23 @@ function CWNGSync:syncDeviceCapabilities(interactive, ensure_networking)
     end
     local root_path = self:getDeliveryRootPath()
     if not root_path then return end
+    -- One run at a time: two would be handed the same deletion. One that never
+    -- ended doesn't count for long.
+    local concerned = self:stillConcerned()
+    local running = capabilities_run
+    if running and running.concerned() and os.time() - running.active_at < 120 then return end
+    local run = { concerned = concerned, active_at = os.time() }
+    capabilities_run = run
+    local function finish()
+        if capabilities_run == run then capabilities_run = nil end
+    end
+    -- Whether to go on after an answer.
+    local function current()
+        run.active_at = os.time()
+        if capabilities_run == run and concerned() then return true end
+        finish()
+        return false
+    end
     local CWNGSyncClient = require("CWNGSyncClient")
     local client = CWNGSyncClient:new{
         service_url = self.settings.server .. "/kosync",
@@ -1569,15 +1594,19 @@ function CWNGSync:syncDeviceCapabilities(interactive, ensure_networking)
     }
 
     local function syncCollections()
+        if not current() then return end
         -- The library builds shelves from its own manifest, cloud books
         -- included; the inventory-only snapshot would duplicate them.
         if self:libraryEnabled() then
+            finish()
             self:retireSnapshotCollections()
             return
         end
         client:get_collections(
             self.settings.username, self.settings.password, Device.model, self.device_id,
             function(ok, snapshot, reason)
+                if not current() then return end
+                finish()
                 if not ok or type(snapshot) ~= "table" then
                     logger.warn("CWNGSync: collection snapshot failed", reason or "unknown error")
                     return
@@ -1611,15 +1640,18 @@ function CWNGSync:syncDeviceCapabilities(interactive, ensure_networking)
     local deleted_paths = {}
     local function finishDeletions()
         if #deleted_paths > 0 then
+            run.active_at = os.time()
             self:refreshLibraryViews(deleted_paths)
         end
         syncCollections()
     end
 
     local function drainDeletions(remaining)
+        if not current() then return end
         client:claim_deletion(
             self.settings.username, self.settings.password, Device.model, self.device_id,
             function(ok, body, reason)
+                if not current() then return end
                 if not ok or type(body) ~= "table" then
                     logger.warn("CWNGSync: deletion claim failed", reason or "unknown error")
                     finishDeletions()
@@ -1698,6 +1730,7 @@ function CWNGSync:collectDeliveries(
         interactive, ensure_networking, remaining, collected, inventory_ready,
         collection_token, skipped)
     local collection_owned
+    local concerned = self:stillConcerned()
     if collection_token ~= nil then
         -- Only a continuation holding the live run's opaque token may recurse.
         -- A delayed callback from an already-finished run is stale and must not
@@ -1753,6 +1786,7 @@ function CWNGSync:collectDeliveries(
                 releaseCollection()
                 return
             end
+            if not concerned() then return releaseCollection() end
             self:collectDeliveries(
                 interactive, false, remaining, collected, true, collection_token, skipped)
         end)
@@ -1783,6 +1817,10 @@ function CWNGSync:collectDeliveries(
         return
     end
     local function onClaim(ok, body, reason)
+        if not concerned() then
+            releaseCollection()
+            return
+        end
         if not ok or type(body) ~= "table" then
             logger.warn("CWNGSync: delivery claim failed", reason or "unknown error")
             if interactive then
@@ -1800,6 +1838,7 @@ function CWNGSync:collectDeliveries(
         -- book (#2329).
         local function continueWith(now_collected)
             UIManager:scheduleIn(0.5, function()
+                if not concerned() then return releaseCollection() end
                 self:collectDeliveries(
                     interactive, false, remaining - 1, now_collected,
                     true, collection_token, skipped)
@@ -1840,13 +1879,10 @@ function CWNGSync:collectDeliveries(
                 return current_free or 0
             end,
             download = function(temp_path)
-                local server, username, password =
-                    self.settings.server, self.settings.username, self.settings.password
                 local downloaded, length, checksum, why = client:download_delivery(
-                    username, password, Device.model, self.device_id, delivery, temp_path)
-                -- KOReader may have been in use meanwhile.
-                if downloaded and (self.settings.server ~= server or self.settings.username ~= username
-                        or self.settings.password ~= password) then
+                    self.settings.username, self.settings.password, Device.model, self.device_id,
+                    delivery, temp_path)
+                if downloaded and not concerned() then
                     return false, nil, nil, "the account changed"
                 end
                 return downloaded, length, checksum, why
@@ -1854,6 +1890,10 @@ function CWNGSync:collectDeliveries(
         })
         if not installed then
             logger.warn("CWNGSync: queued book was not installed", install_error)
+            if not concerned() then
+                releaseCollection()
+                return
+            end
             if interactive then
                 UIManager:show(InfoMessage:new{
                     text = T(_("Queued book could not be installed: %1"),
@@ -1883,6 +1923,7 @@ function CWNGSync:collectDeliveries(
                 self.device_id, delivery.id, delivery.claim_token,
                 "insufficient_storage", current_free, current_total,
                 function(refused, _refusal_body, refusal_reason)
+                    if not concerned() then return releaseCollection() end
                     if not refused then
                         logger.warn("CWNGSync: delivery refusal report failed",
                             refusal_reason or "unknown error")
@@ -1895,6 +1936,10 @@ function CWNGSync:collectDeliveries(
         local noted, note_error = pcall(self.noteDelivered, self, installed)
         if not noted then logger.warn("CWNGSync: could not note the sent book", note_error) end
         self:startCopyAtSavedPlace(installed.path)
+        if not concerned() then
+            releaseCollection()
+            return
+        end
         self:refreshLibraryViews({ installed.path })
         Home.bookArrived(installed.path)
         client:complete_delivery(
@@ -2137,6 +2182,7 @@ function CWNGSync:pullLibraryProgress(ensure_networking)
         service_spec = self.path .. "/api.json"
     }
 
+    local concerned = self:stillConcerned()
     local index = 1
     local remote_found = 0
     local changed = 0
@@ -2162,6 +2208,7 @@ function CWNGSync:pullLibraryProgress(ensure_networking)
     end
 
     local function pullNextBook()
+        if not concerned() then return end
         local file_path = paths[index]
         index = index + 1
 
@@ -2189,6 +2236,14 @@ function CWNGSync:pullLibraryProgress(ensure_networking)
             self.device_id,
             function(request_ok, body)
                 logger.dbg("CWNGSync: [Bulk Pull] server response for", file_path, "ok=", request_ok, "body=", body)
+                if not concerned() then return end
+                local reader = package.loaded["apps/reader/readerui"]
+                reader = reader and reader.instance
+                if reader and reader.document and reader.document.file == file_path then
+                    -- Opened meanwhile: opening it asked for its place too.
+                    pullNextBook()
+                    return
+                end
                 if not request_ok or type(body) ~= "table" then
                     failed = failed + 1
                     pullNextBook()
@@ -2453,6 +2508,8 @@ function CWNGSync:getProgress(ensure_networking, interactive)
     -- Set before asking: a request that fails clears it, so the next try is
     -- not mistaken for a repeat.
     self.pull_timestamp = now
+    local concerned = self:stillConcerned(current_file)
+    local asked_at = self:getLastProgress()
     local ok, err = pcall(client.get_progress,
         client,
         self.settings.username,
@@ -2461,9 +2518,14 @@ function CWNGSync:getProgress(ensure_networking, interactive)
         Device.model,
         self.device_id,
         function(ok, body)
+            if not concerned() then
+                logger.dbg("CWNGSync: [Pull] end for", current_file, "which is no longer open")
+                return
+            end
             local read_on = false
             if ok and body then
                 read_on = self:placeAnswered()
+                    or asked_at ~= nil and Pending.movedSince(tostring(asked_at), self:getLastProgress())
             else
                 self.pull_timestamp = 0
             end
@@ -2604,11 +2666,11 @@ function CWNGSync:getProgress(ensure_networking, interactive)
                     })
                 end
             else -- if not self_older then
-                if self.settings.sync_backward == SYNC_STRATEGY.SILENT then
+                if self.settings.sync_backward == SYNC_STRATEGY.SILENT and not read_on then
                     self:syncToProgress(remote)
                     showSyncedMessage()
                     logger.dbg("CWNGSync: [Pull] end for", current_file, "auto-applied older remote progress")
-                elseif self.settings.sync_backward == SYNC_STRATEGY.PROMPT then
+                elseif self.settings.sync_backward ~= SYNC_STRATEGY.DISABLE then
                     logger.dbg("CWNGSync: [Pull] awaiting prompt to apply older remote progress for", current_file)
                     UIManager:show(ConfirmBox:new{
                         text = T(_("Sync to previous location %1% from device '%2'?"),
@@ -2862,9 +2924,12 @@ function CWNGSync:syncAnnotations(interactive)
         service_spec = self.path .. "/api.json",
     }
 
+    local file = self:getCurrentDocumentFile()
+    local concerned, same_account = self:stillConcerned(file), self:stillConcerned()
     client:pull_annotations(self.settings.username, self.settings.password, digest,
         Device.model, self.device_id,
         function(ok, body)
+            if not concerned() then return end
             if not ok or type(body) ~= "table" then
                 if interactive then showSyncError() end
                 return
@@ -2950,6 +3015,17 @@ function CWNGSync:syncAnnotations(interactive)
                 client:push_annotations(self.settings.username, self.settings.password, digest,
                     diff.send_to_server, deleted, Device.model, self.device_id,
                     function(ok2, _body2, reason)
+                        if not concerned() then
+                            -- The book is closed. What the server has now is
+                            -- noted in its file, or a highlight deleted later
+                            -- would come back from the server.
+                            if ok2 and plan.may_save_watermark and same_account() then
+                                local ids = SyncLogic.annotationIds(localList)
+                                for _, id in ipairs(drawn or {}) do ids[#ids + 1] = id end
+                                self:saveBookSetting(file, ANNOTATION_WATERMARK_KEY, ids)
+                            end
+                            return
+                        end
                         -- Only once the server has it: a failed push must leave
                         -- the deletion pending, not forget it.
                         if ok2 and plan.may_save_watermark then

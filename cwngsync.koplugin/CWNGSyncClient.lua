@@ -206,6 +206,11 @@ function CWNGSyncClient:init()
         -- "Share my place" works here before a first place is sent.
         req.headers["X-CWNG-Plugin-Version"] = CWNGSyncClient.plugin_version
     end
+    -- Not under the name below: KOReader's own sync plugin puts its version
+    -- there, perhaps while a request here waits for its turn.
+    package.loaded["Spore.Middleware.CWNGOutside"] = {
+        call = function(args, req) return CWNGSyncClient._requestOutside(req, args.timeouts) end,
+    }
     package.loaded["Spore.Middleware.AsyncHTTP"] = {}
     require("Spore.Middleware.AsyncHTTP").call = function(args, req)
         -- disable async http if Turbo looper is missing
@@ -257,23 +262,104 @@ function CWNGSyncClient:authorize(username, password)
     end
 end
 
-local function performRequest(self, operation, timeouts, callback, label, inline)
-    socketutil:set_timeout(timeouts[1], timeouts[2])
-    if inline then
-        -- Suspend and Wi-Fi teardown need the reply before the event returns.
-        local ok, res = pcall(operation)
-        socketutil:reset_timeout()
-        return finish(callback, ok, res, label, true)
+-- How long a background request may take beyond its own limits: starting the
+-- process and finding the server's address have none.
+local BACKGROUND_GRACE = 20
+
+-- Every small request. `request` has:
+--   call        the Spore call
+--   callback    see finish()
+--   label       for the log
+--   timeouts    socketutil's { block, total }
+--   username, password     left out before the device has any
+--   device, device_id      sent as headers, for calls without a body
+--   inline      true: the answer comes before this returns, with the screen
+--               held; "wait": the same, except that inside Background.run
+--               KOReader stays usable meanwhile
+--   no_queue    doesn't wait for the requests asked for before
+--
+-- Otherwise the callback comes later, with KOReader usable until then. Where
+-- no process can be started (cwng_background.lua) and without Turbo, it comes
+-- before this returns.
+local function performRequest(self, request)
+    local timeouts = request.timeouts
+    -- transport: the middleware that makes the request, if not Spore itself.
+    -- Set up only now: a request may have waited for its turn, and the client
+    -- been used in between.
+    local function ask(transport, args)
+        self.client:reset_middlewares()
+        self.client:enable("Format.JSON")
+        self.client:enable("GinClient")
+        if request.username then
+            self.client:enable("CWNGSyncAuth", { username = request.username, password = request.password })
+        end
+        if request.device_id then
+            self.client:enable("CWNGDeviceHeaders", { device = request.device, device_id = request.device_id })
+        end
+        if transport then self.client:enable(transport, args) end
+        return request.call()
     end
-    local co = coroutine.create(function()
-        local ok, res = pcall(operation)
-        finish(callback, ok, res, label)
-    end)
-    self.client:enable("AsyncHTTP", { thread = co })
-    coroutine.resume(co)
+    local function blocking(...)
+        socketutil:set_timeout(timeouts[1], timeouts[2])
+        local ok, res = pcall(ask, ...)
+        socketutil:reset_timeout()
+        return finish(request.callback, ok, res, request.label, request.inline)
+    end
+    local function background()
+        -- Not set_timeout() here: KOReader's own requests go on meanwhile.
+        local ok, res = pcall(ask, "CWNGOutside", { timeouts = timeouts })
+        socketutil:reset_timeout()
+        if not ok then error(res, 0) end
+        return res
+    end
+    if request.inline == true or (request.inline and not Background.available()) then
+        -- Suspend and Wi-Fi teardown need the reply before the event returns.
+        return blocking()
+    elseif request.inline then
+        local ok, res = pcall(background)
+        return finish(request.callback, ok, res, request.label, true)
+    end
+    if not UIManager.looper and Background.available() then
+        local function done(ok, res) finish(request.callback, ok, res, request.label) end
+        if not request.no_queue then return Background.queue(background, done) end
+        return Background.run(function() done(pcall(background)) end)
+    end
+    local co = coroutine.create(blocking)
+    coroutine.resume(co, "AsyncHTTP", { thread = co })
     if UIManager.looper then UIManager:setInputTimeout() end
     socketutil:reset_timeout()
 end
+
+-- One request of performRequest's, made by cwng_child.lua. Returns the
+-- response as Spore wants it, or nil when KOReader has to make it.
+local function requestOutside(req, timeouts)
+    req:finalize()
+    local headers = {}
+    for name, value in pairs(req.headers) do
+        if type(name) == "string" then headers[name] = tostring(value) end
+    end
+    local body = req.env.spore.body or req.env.spore.payload
+    if req.method == "POST" and not headers["content-length"] then headers["content-length"] = "0" end
+    local http = require("socket.http")
+    local asked, status, response_headers, response_body = Background.request({ job = "http", spec = {
+        url = req.url,
+        method = req.method,
+        headers = headers,
+        body = type(body) == "string" and body or nil,
+        block = timeouts[1],
+        total = timeouts[2],
+        user_agent = http.USERAGENT,
+        proxy = http.PROXY,
+    } }, timeouts[2] + BACKGROUND_GRACE)
+    if not asked then
+        socketutil:set_timeout(timeouts[1], timeouts[2])
+        return nil
+    end
+    -- Without an answer the second is the reason, as LuaSocket gives it.
+    if not status then error(response_headers or "no response from server", 0) end
+    return { request = req, status = status, headers = response_headers, body = response_body }
+end
+CWNGSyncClient._requestOutside = requestOutside
 
 function CWNGSyncClient:update_progress(
         username,
@@ -287,25 +373,25 @@ function CWNGSyncClient:update_progress(
         timestamp,
         inline,
         content_digest)
-    self.client:reset_middlewares()
-    self.client:enable("Format.JSON")
-    self.client:enable("GinClient")
-    self.client:enable("CWNGSyncAuth", {
-        username = username,
-        password = password,
+    performRequest(self, {
+        call = function()
+            return self.client:update_progress({
+                document = document,
+                content_digest = content_digest,
+                progress = tostring(progress),
+                percentage = percentage,
+                device = device,
+                device_id = device_id,
+                timestamp = timestamp or os.time(),
+            })
+        end,
+        callback = callback,
+        label = "CWNGSyncClient:update_progress",
+        timeouts = PROGRESS_TIMEOUTS,
+        username = username, password = password,
+        device = device, device_id = device_id,
+        inline = inline,
     })
-    self.client:enable("CWNGDeviceHeaders", { device = device, device_id = device_id })
-    performRequest(self, function()
-        return self.client:update_progress({
-            document = document,
-            content_digest = content_digest,
-            progress = tostring(progress),
-            percentage = percentage,
-            device = device,
-            device_id = device_id,
-            timestamp = timestamp or os.time(),
-        })
-    end, PROGRESS_TIMEOUTS, callback, "CWNGSyncClient:update_progress", inline)
 end
 
 function CWNGSyncClient:get_progress(
@@ -317,40 +403,32 @@ function CWNGSyncClient:get_progress(
         callback,
         inline,
         content_digest)
-    self.client:reset_middlewares()
-    self.client:enable("Format.JSON")
-    self.client:enable("GinClient")
-    self.client:enable("CWNGSyncAuth", {
-        username = username,
-        password = password,
+    performRequest(self, {
+        call = function()
+            return self.client:get_progress({
+                document = document,
+                content_digest = content_digest,
+                -- Tell the server this build can act on a percentage with no
+                -- locator (#1366). Servers that predate it ignore the
+                -- parameter; servers that understand it withhold those rows
+                -- from clients that stay silent, so sending it is what opts
+                -- this device into web-reader and Kobo positions.
+                position_kinds = "locator,percentage",
+            })
+        end,
+        callback = callback,
+        label = "CWNGSyncClient:get_progress",
+        timeouts = PROGRESS_TIMEOUTS,
+        username = username, password = password,
+        device = device, device_id = device_id,
+        inline = inline,
     })
-    self.client:enable("CWNGDeviceHeaders", { device = device, device_id = device_id })
-    performRequest(self, function()
-        return self.client:get_progress({
-            document = document,
-            content_digest = content_digest,
-            -- Tell the server this build can act on a percentage with no
-            -- locator (#1366). Servers that predate it ignore the
-            -- parameter; servers that understand it withhold those rows
-            -- from clients that stay silent, so sending it is what opts
-            -- this device into web-reader and Kobo positions.
-            position_kinds = "locator,percentage",
-        })
-    end, PROGRESS_TIMEOUTS, callback, "CWNGSyncClient:get_progress", inline)
 end
 
 function CWNGSyncClient:report_inventory(
         username, password, device, device_id, inventory, free_space, total_space, callback)
-    self.client:reset_middlewares()
-    self.client:enable("Format.JSON")
-    self.client:enable("GinClient")
-    self.client:enable("CWNGSyncAuth", {
-        username = username,
-        password = password,
-    })
-    socketutil:set_timeout(INVENTORY_TIMEOUTS[1], INVENTORY_TIMEOUTS[2])
-    local co = coroutine.create(function()
-        local ok, res = pcall(function()
+    performRequest(self, {
+        call = function()
             return self.client:report_inventory({
                 device = device,
                 device_id = device_id,
@@ -358,27 +436,18 @@ function CWNGSyncClient:report_inventory(
                 free_space = free_space,
                 total_space = total_space,
             })
-        end)
-        finish(callback, ok, res, "CWNGSyncClient:report_inventory")
-    end)
-    self.client:enable("AsyncHTTP", {thread = co})
-    coroutine.resume(co)
-    if UIManager.looper then UIManager:setInputTimeout() end
-    socketutil:reset_timeout()
+        end,
+        callback = callback,
+        label = "CWNGSyncClient:report_inventory",
+        timeouts = INVENTORY_TIMEOUTS,
+        username = username, password = password,
+    })
 end
 
 function CWNGSyncClient:claim_delivery(
         username, password, device, device_id, free_space, total_space, callback, skipped)
-    self.client:reset_middlewares()
-    self.client:enable("Format.JSON")
-    self.client:enable("GinClient")
-    self.client:enable("CWNGSyncAuth", {
-        username = username,
-        password = password,
-    })
-    socketutil:set_timeout(INVENTORY_TIMEOUTS[1], INVENTORY_TIMEOUTS[2])
-    local co = coroutine.create(function()
-        local ok, res = pcall(function()
+    performRequest(self, {
+        call = function()
             return self.client:claim_delivery({
                 device = device,
                 device_id = device_id,
@@ -387,25 +456,25 @@ function CWNGSyncClient:claim_delivery(
                 -- Left out when empty: servers before v4.1.84 refuse the field.
                 skip = skipped and #skipped > 0 and skipped or nil,
             })
-        end)
-        finish(callback, ok, res, "CWNGSyncClient:claim_delivery")
-    end)
-    self.client:enable("AsyncHTTP", {thread = co})
-    coroutine.resume(co)
-    if UIManager.looper then UIManager:setInputTimeout() end
-    socketutil:reset_timeout()
+        end,
+        callback = callback,
+        label = "CWNGSyncClient:claim_delivery",
+        timeouts = INVENTORY_TIMEOUTS,
+        username = username, password = password,
+    })
 end
 
-local function jsonRequest(self, operation, username, password, callback, label, device, device_id, inline, limits)
-    self.client:reset_middlewares()
-    self.client:enable("Format.JSON")
-    self.client:enable("GinClient")
-    self.client:enable("CWNGSyncAuth", { username = username, password = password })
-    if device_id then
-        self.client:enable("CWNGDeviceHeaders", { device = device, device_id = device_id })
-    end
-    local timeouts = limits or (inline and PROGRESS_TIMEOUTS or INVENTORY_TIMEOUTS)
-    performRequest(self, operation, timeouts, callback, label, inline)
+local function jsonRequest(self, operation, username, password, callback, label, device, device_id, inline, limits, no_queue)
+    performRequest(self, {
+        call = operation,
+        callback = callback,
+        label = label,
+        timeouts = limits or (inline and PROGRESS_TIMEOUTS or INVENTORY_TIMEOUTS),
+        username = username, password = password,
+        device = device, device_id = device_id,
+        inline = inline,
+        no_queue = no_queue,
+    })
 end
 
 function CWNGSyncClient:get_book_description(username, password, device, device_id, book_id, callback)
@@ -415,12 +484,12 @@ function CWNGSyncClient:get_book_description(username, password, device, device_
                 book_id = tostring(book_id),
             })
         end, username, password, done, "CWNGSyncClient:get_book_description",
-            device, device_id, inline, { 1, 3 })
+            device, device_id, inline, { 1, 3 }, true)
     end
-    if UIManager.looper then
+    if UIManager.looper or Background.available() then
         return request(callback, false)
     end
-    -- Without Turbo, AsyncHTTP falls back to blocking LuaSocket. Keep even
+    -- Otherwise AsyncHTTP falls back to blocking LuaSocket. Keep even
     -- DNS resolution off the UI thread and return only the description.
     local Trapper = require("ui/trapper")
     Trapper:wrap(function()
@@ -498,16 +567,8 @@ end
 function CWNGSyncClient:complete_delivery(
         username, password, device, device_id, delivery_id, claim_token,
         lpath, checksum, size, mtime, callback)
-    self.client:reset_middlewares()
-    self.client:enable("Format.JSON")
-    self.client:enable("GinClient")
-    self.client:enable("CWNGSyncAuth", {
-        username = username,
-        password = password,
-    })
-    socketutil:set_timeout(INVENTORY_TIMEOUTS[1], INVENTORY_TIMEOUTS[2])
-    local co = coroutine.create(function()
-        local ok, res = pcall(function()
+    performRequest(self, {
+        call = function()
             return self.client:complete_delivery({
                 device = device,
                 device_id = device_id,
@@ -518,13 +579,12 @@ function CWNGSyncClient:complete_delivery(
                 size = size,
                 mtime = mtime,
             })
-        end)
-        finish(callback, ok, res, "CWNGSyncClient:complete_delivery")
-    end)
-    self.client:enable("AsyncHTTP", {thread = co})
-    coroutine.resume(co)
-    if UIManager.looper then UIManager:setInputTimeout() end
-    socketutil:reset_timeout()
+        end,
+        callback = callback,
+        label = "CWNGSyncClient:complete_delivery",
+        timeouts = INVENTORY_TIMEOUTS,
+        username = username, password = password,
+    })
 end
 
 local function responseHeader(headers, wanted)
@@ -572,11 +632,13 @@ local function downloadOutcome(local_path, fetched, code, headers, status)
 end
 
 local function fetchJob(files, timeouts, stop_after)
+    local http = require("socket.http")
     return { job = "fetch", spec = {
         files = files,
         block = timeouts[1],
         total = timeouts[2],
-        user_agent = require("socket.http").USERAGENT,
+        user_agent = http.USERAGENT,
+        proxy = http.PROXY,
         stop_after = stop_after,
     } }
 end
@@ -624,14 +686,8 @@ end
 function CWNGSyncClient:get_library(
         username, password, device, device_id, cursor, if_revision, limit, timeouts, callback)
     timeouts = timeouts or INVENTORY_TIMEOUTS
-    self.client:reset_middlewares()
-    self.client:enable("Format.JSON")
-    self.client:enable("GinClient")
-    self.client:enable("CWNGSyncAuth", { username = username, password = password })
-    self.client:enable("CWNGDeviceHeaders", { device = device, device_id = device_id })
-    socketutil:set_timeout(timeouts[1], timeouts[2])
-    local co = coroutine.create(function()
-        local ok, res = pcall(function()
+    performRequest(self, {
+        call = function()
             return self.client:get_library({
                 device = device,
                 device_id = device_id,
@@ -639,13 +695,13 @@ function CWNGSyncClient:get_library(
                 limit = limit,
                 if_revision = if_revision,
             })
-        end)
-        finish(callback, ok, res, "CWNGSyncClient:get_library")
-    end)
-    self.client:enable("AsyncHTTP", { thread = co })
-    coroutine.resume(co)
-    if UIManager.looper then UIManager:setInputTimeout() end
-    socketutil:reset_timeout()
+        end,
+        callback = callback,
+        label = "CWNGSyncClient:get_library",
+        timeouts = timeouts,
+        username = username, password = password,
+        device = device, device_id = device_id,
+    })
 end
 
 function CWNGSyncClient:update_read_status(
@@ -664,18 +720,7 @@ end
 -- Pairing runs before the device has any credentials, so these two calls go
 -- out without the auth middleware.
 local function publicJsonRequest(self, operation, callback, label)
-    self.client:reset_middlewares()
-    self.client:enable("Format.JSON")
-    self.client:enable("GinClient")
-    socketutil:set_timeout(AUTH_TIMEOUTS[1], AUTH_TIMEOUTS[2])
-    local co = coroutine.create(function()
-        local ok, res = pcall(operation)
-        finish(callback, ok, res, label)
-    end)
-    self.client:enable("AsyncHTTP", { thread = co })
-    coroutine.resume(co)
-    if UIManager.looper then UIManager:setInputTimeout() end
-    socketutil:reset_timeout()
+    performRequest(self, { call = operation, callback = callback, label = label, timeouts = AUTH_TIMEOUTS })
 end
 
 function CWNGSyncClient:pair_start(device, device_id, callback)
@@ -843,27 +888,18 @@ end
 
 -- Phase 2: pull annotations for a document (server -> device).
 function CWNGSyncClient:pull_annotations(username, password, document, device, device_id, callback)
-    self.client:reset_middlewares()
-    self.client:enable("Format.JSON")
-    self.client:enable("GinClient")
-    self.client:enable("CWNGSyncAuth", {
-        username = username,
-        password = password,
-    })
-    self.client:enable("CWNGDeviceHeaders", { device = device, device_id = device_id })
-    socketutil:set_timeout(ANNOTATION_TIMEOUTS[1], ANNOTATION_TIMEOUTS[2])
-    local co = coroutine.create(function()
-        local ok, res = pcall(function()
+    performRequest(self, {
+        call = function()
             return self.client:pull_annotations({
                 document = document,
             })
-        end)
-        finish(callback, ok, res, "CWNGSyncClient:pull_annotations")
-    end)
-    self.client:enable("AsyncHTTP", {thread = co})
-    coroutine.resume(co)
-    if UIManager.looper then UIManager:setInputTimeout() end
-    socketutil:reset_timeout()
+        end,
+        callback = callback,
+        label = "CWNGSyncClient:pull_annotations",
+        timeouts = ANNOTATION_TIMEOUTS,
+        username = username, password = password,
+        device = device, device_id = device_id,
+    })
 end
 
 -- Phase 2: push annotations for a document (device -> server).
@@ -890,17 +926,8 @@ end
 -- `device` and `device_id` name the e-reader, so the website can say which one
 -- a highlight came from.
 function CWNGSyncClient:push_annotations(username, password, document, annotations, deleted, device, device_id, callback)
-    self.client:reset_middlewares()
-    self.client:enable("Format.JSON")
-    self.client:enable("GinClient")
-    self.client:enable("CWNGSyncAuth", {
-        username = username,
-        password = password,
-    })
-    self.client:enable("CWNGDeviceHeaders", { device = device, device_id = device_id })
-    socketutil:set_timeout(ANNOTATION_TIMEOUTS[1], ANNOTATION_TIMEOUTS[2])
-    local co = coroutine.create(function()
-        local ok, res = pcall(function()
+    performRequest(self, {
+        call = function()
             return self.client:push_annotations({
                 document = document,
                 annotations = annotations,
@@ -909,13 +936,13 @@ function CWNGSyncClient:push_annotations(username, password, document, annotatio
                 device = device,
                 device_id = device_id,
             })
-        end)
-        finish(callback, ok, res, "CWNGSyncClient:push_annotations")
-    end)
-    self.client:enable("AsyncHTTP", {thread = co})
-    coroutine.resume(co)
-    if UIManager.looper then UIManager:setInputTimeout() end
-    socketutil:reset_timeout()
+        end,
+        callback = callback,
+        label = "CWNGSyncClient:push_annotations",
+        timeouts = ANNOTATION_TIMEOUTS,
+        username = username, password = password,
+        device = device, device_id = device_id,
+    })
 end
 
 return CWNGSyncClient

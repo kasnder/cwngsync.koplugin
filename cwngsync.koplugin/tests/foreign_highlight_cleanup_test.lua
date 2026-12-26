@@ -169,6 +169,7 @@ local function newHarness(opts)
         path = ".",
         device_id = "this-kindle",
         hasCurrentDocument = function() return true end,
+        stillConcerned = function() return function() return true end end,
         getDocumentDigest = function() return "digest" end,
         getCurrentDocumentFile = function() return "/books/book.epub" end,
         refreshLibraryViews = function() end,
