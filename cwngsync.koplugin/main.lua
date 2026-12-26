@@ -1339,6 +1339,78 @@ function CWNGSync:buildInventory(paths, root_path)
     return inventory
 end
 
+-- The scan as a job of cwng_child.lua, or nil when something about it cannot be
+-- told to another process.
+function CWNGSync:inventoryScanJob()
+    local ok, spec = pcall(function()
+        local root_path = self:getDeliveryRootPath()
+        if not root_path then return nil end
+        -- As in getInventoryBooks.
+        local library = self:libraryEnabled()
+        local only_ours = library and root_path ~= self:getLibraryRoot()
+        local left = only_ours and self:leftBooksIn(root_path) or nil
+        if left and left.owner then return nil end
+        local DocumentRegistry = require("document/documentregistry")
+        local DocSettings = require("docsettings")
+        local suffixes = {}
+        for suffix in pairs(DocumentRegistry.filetype_provider) do suffixes[suffix] = true end
+        -- A file type the reader chose a document reader for, as
+        -- DocumentRegistry:hasProvider counts it (auxiliary ones excluded).
+        for suffix, key in pairs(G_reader_settings:readSetting("provider") or {}) do
+            local provider = DocumentRegistry.known_providers and DocumentRegistry.known_providers[key]
+            if provider and not provider.order then suffixes[suffix] = true end
+        end
+        local hash = G_reader_settings:readSetting("document_metadata_folder", "doc") == "hash"
+            or DocSettings.isHashLocationEnabled()
+        local history = require("datastorage"):getHistoryDir()
+        return {
+            root = root_path,
+            recursive = not only_ours,
+            only_ours = only_ours,
+            left = left and left.names,
+            matching = self.settings.document_matching == "filename" and "filename" or "binary",
+            suffixes = suffixes,
+            sidecar = {
+                dir = DocSettings.getSidecarStorage("dir"),
+                hash_dir = hash and DocSettings.getSidecarStorage("hash") or nil,
+                history_dir = util.directoryExists(history) and history or nil,
+            },
+            placeholders = library and self:libraryPlaceholderSpec() or nil,
+        }
+    end)
+    if not ok then logger.warn("CWNGSync: the library scan stays in KOReader:", spec) end
+    return ok and spec and { job = "scan", spec = spec } or nil
+end
+
+-- What cwng_inventory_scan.lua found, as buildInventory returns it.
+function CWNGSync:completeInventory(scan, root_path)
+    local inventory, more = {}, {}
+    for _, item in ipairs(scan.items) do
+        inventory[#inventory + 1] = {
+            lpath = inventoryRelativePath(item.path, root_path),
+            checksum = item.checksum,
+            size = item.size,
+            mtime = item.mtime,
+        }
+    end
+    if #scan.candidates > 0 then
+        local DocumentRegistry = require("document/documentregistry")
+        for _, path in ipairs(scan.candidates) do
+            local ok, has_provider = pcall(DocumentRegistry.hasProvider, DocumentRegistry, path)
+            if ok and has_provider then more[#more + 1] = path end
+        end
+    end
+    for _, path in ipairs(scan.unresolved) do more[#more + 1] = path end
+    for _, path in ipairs(scan.skipped) do
+        logger.warn("CWNGSync: skipping unreadable inventory entry", path)
+    end
+    for _, item in ipairs(self:buildInventory(more, root_path)) do inventory[#inventory + 1] = item end
+    return inventory
+end
+
+-- Reports asked for while one is being made, or nil when none is.
+local inventory_waiting
+
 function CWNGSync:reportInventory(interactive, ensure_networking, on_complete)
     if interactive then Reach.tryNow() end
     if not self.settings.password then
@@ -1358,8 +1430,55 @@ function CWNGSync:reportInventory(interactive, ensure_networking, on_complete)
         return
     end
 
+    -- One at a time: an older scan must not reach the server after a newer one.
+    -- What is asked for meanwhile gets a scan of its own, as the device may
+    -- have changed since this one looked.
+    if inventory_waiting then
+        inventory_waiting[#inventory_waiting + 1] = function()
+            self:reportInventory(interactive, false, on_complete)
+        end
+        return
+    end
+    inventory_waiting = {}
+    Background.run(function()
+        local ran, err = pcall(self.sendInventory, self, interactive, on_complete)
+        local waiting = inventory_waiting
+        inventory_waiting = nil
+        for _, report in ipairs(waiting) do report() end
+        if not ran then error(err, 0) end
+    end)
+end
+
+-- The books on this device and the folder they were looked for in, or nil,
+-- nil and the reason. Inside
+-- Background.run KOReader stays usable meanwhile, where the device allows it.
+function CWNGSync:scanInventory()
+    local job = Background.available() and self:inventoryScanJob()
+    if job then
+        local asked, scan, reason = Background.request(job)
+        if asked and scan then return self:completeInventory(scan, job.spec.root), job.spec.root end
+        if asked then
+            logger.warn("CWNGSync: library scan failed", reason)
+            -- Here it would take as long, with the screen held.
+            if reason == "timeout" then return nil, nil, reason end
+        end
+    end
     local paths, root_path = self:getInventoryBooks()
-    local inventory = self:buildInventory(paths, root_path)
+    return self:buildInventory(paths, root_path), root_path
+end
+
+function CWNGSync:sendInventory(interactive, on_complete)
+    local server, username, password = self.settings.server, self.settings.username, self.settings.password
+    local inventory, root_path, scan_error = self:scanInventory()
+    if not inventory then
+        if on_complete then on_complete(false, nil, scan_error) end
+        return
+    end
+    -- KOReader may have been in use meanwhile.
+    if self.settings.server ~= server or self.settings.username ~= username or self.settings.password ~= password then
+        if on_complete then on_complete(false, nil, "the account changed") end
+        return
+    end
     local free_space, total_space = self:getStorageSpace(root_path)
     local CWNGSyncClient = require("CWNGSyncClient")
     local client = CWNGSyncClient:new{

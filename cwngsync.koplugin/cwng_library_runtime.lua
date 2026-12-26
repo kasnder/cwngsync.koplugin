@@ -451,6 +451,23 @@ function Runtime:libraryPlaceholderTest()
     end
 end
 
+-- What that test knows, as plain tables another process can be given
+-- (cwng_inventory_scan.lua).
+function Runtime:libraryPlaceholderSpec()
+    local state = self:getLibraryState()
+    local sizes, recorded = {}, {}
+    for path, known in pairs(Library.placeholderIndex(state)) do
+        -- A record without a size never matches a file, as above.
+        sizes[path] = type(known.size) == "number" and known.size or -1
+    end
+    for _, known in pairs(state.books or {}) do
+        if known.path then recorded[known.path] = true end
+    end
+    local root = self.settings and self.settings.library_root
+    local prefix = type(root) == "string" and root ~= "" and root:gsub("/*$", "/") or nil
+    return { sizes = sizes, recorded = recorded, prefix = prefix, max_bytes = PLACEHOLDER_MAX_BYTES }
+end
+
 local function isoToTime(value)
     if type(value) ~= "string" then return nil end
     local y, mo, d, h, mi, s = value:match("^(%d%d%d%d)-(%d%d)-(%d%d)[T ](%d%d):(%d%d):(%d%d)")

@@ -1,5 +1,5 @@
 --[[
-Runs a book download outside KOReader's own process.
+Runs a book download, or a scan of the library, outside KOReader's own process.
 
 Without Turbo a request holds KOReader's screen until it ends, which for a
 book is as long as the whole download (#3096). A forked copy of KOReader would
