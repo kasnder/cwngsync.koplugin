@@ -337,7 +337,6 @@ function CWNGSync:onReaderReady()
     if self:rescueOpenedPlaceholder() then return end
     self:markOpened(self:getCurrentDocumentFile())
     if not self:isConfigured() then return end
-    self:finishCopyPlacement(self:getCurrentDocumentFile())
     self:askForPlace()
     -- Only when already online: opening a book never asks for Wi-Fi.
     if self.settings.auto_sync and NetworkMgr:isConnected() then
@@ -2313,46 +2312,35 @@ function CWNGSync:pullLibraryProgress(ensure_networking)
     pullNextBook()
 end
 
-function CWNGSync:exactPlaceUnavailable()
-    UIManager:show(InfoMessage:new{
-        text = _("Could not restore the exact reading position. Try pulling progress again before reading on."),
-        timeout = 6,
-    })
-    return false
-end
-
+-- `position` is a descriptor from SyncLogic.resolveRemotePosition, not a raw
+-- progress string.
+--
+-- A percentage-only position (#1366) is seeked with GotoPercent, which both
+-- engines implement (ReaderRolling:onGotoPercent, ReaderPaging:onGotoPercent)
+-- and which takes whole percent. It lands near where the other device stopped
+-- rather than exactly there -- the sending side had no locator this engine
+-- could resolve, so approximate is the best available answer and is still much
+-- closer than not moving at all.
 function CWNGSync:syncToProgress(position)
-    if type(position) ~= "table" or position.kind == "none" then return false end
-    local doc = self.ui.document
-    local progress = position.progress
+    if type(position) ~= "table" or position.kind == "none" then
+        logger.dbg("CWNGSync: [Sync] no usable remote position")
+        return
+    end
+
     if position.kind == "percentage" then
+        logger.dbg("CWNGSync: [Sync] progress to", position.percent_whole, "%")
         self.ui:handleEvent(Event:new("GotoPercent", position.percent_whole))
-    elseif doc.info.has_pages then
-        local page = tonumber(progress)
-        if not page or page < 1 or page % 1 ~= 0 or page > doc.info.number_of_pages then
-            return self:exactPlaceUnavailable()
-        end
-        local previous = self.ui:getCurrentPage()
-        self.ui:handleEvent(Event:new("GotoPage", page))
-        if self.ui:getCurrentPage() ~= page then
-            self.ui:handleEvent(Event:new("GotoPage", previous))
-            return self:exactPlaceUnavailable()
-        end
+        self:recordOpenedPosition()
+        return
+    end
+
+    logger.dbg("CWNGSync: [Sync] progress to", position.progress)
+    if self.ui.document.info.has_pages then
+        self.ui:handleEvent(Event:new("GotoPage", tonumber(position.progress)))
     else
-        if type(progress) ~= "string" or not doc:isXPointerInDocument(progress) then
-            return self:exactPlaceUnavailable()
-        end
-        local previous = self:getLastProgress()
-        self.ui:handleEvent(Event:new("GotoXPointer", progress))
-        -- ReaderRolling stores the requested string even if the jump failed.
-        -- Restore the old locator so closing cannot send the failed jump.
-        if not doc:isXPointerInCurrentPage(progress) then
-            if previous then self.ui:handleEvent(Event:new("GotoXPointer", previous)) end
-            return self:exactPlaceUnavailable()
-        end
+        self.ui:handleEvent(Event:new("GotoXPointer", position.progress))
     end
     self:recordOpenedPosition()
-    return true
 end
 
 function CWNGSync:updateProgress(ensure_networking, interactive, on_suspend)
@@ -2612,19 +2600,8 @@ function CWNGSync:getProgress(ensure_networking, interactive)
             body.percentage = Math.roundPercent(tonumber(body.percentage) or 0)
             logger.dbg("CWNGSync: Current progress:", percentage * 100, "% =>", progress)
 
-            -- Never substitute a percentage when restoring a download or
-            -- when the reader explicitly asks for the saved location.
-            if remote.kind == "percentage" and (interactive or self.copy_file == current_file or not has_own_place) then
-                if interactive or not self.copy_file then self:exactPlaceUnavailable() end
-                return
-            end
-            local same_locator = remote.kind == "locator" and body.progress == progress
-            if same_locator and not has_own_place and not self.ui.document.info.has_pages then
-                -- Older releases wrote the requested XPointer before the first open.
-                same_locator = self.ui.document:isXPointerInCurrentPage(progress)
-            end
-            if (not interactive and has_own_place and percentage == body.percentage)
-            or same_locator
+            if percentage == body.percentage
+            or body.progress == progress
             or (not interactive and self:startedAt(current_file, body.progress)) then
                 logger.dbg("CWNGSync: [Pull] end for", current_file, "progress already synchronized")
                 if interactive then
@@ -2647,14 +2624,15 @@ function CWNGSync:getProgress(ensure_networking, interactive)
                         text = T(_("The latest position on the server, %1%, was saved from this device. Go to it?"),
                                  Math.round(body.percentage * 100)),
                         ok_callback = function()
-                            if self:syncToProgress(remote) then showSyncedMessage() end
+                            self:syncToProgress(remote)
+                            showSyncedMessage()
                         end,
                     })
                     return
                 end
                 -- If user actively pulls progress from other devices,
                 -- we always update the progress without further confirmation.
-                if not self:syncToProgress(remote) then return end
+                self:syncToProgress(remote)
                 showSyncedMessage()
                 logger.dbg("CWNGSync: [Pull] end for", current_file, "interactive sync applied", {
                     remote_progress = body.progress,
@@ -2679,7 +2657,7 @@ function CWNGSync:getProgress(ensure_networking, interactive)
             end
             if self_older then
                 if self.settings.sync_forward == SYNC_STRATEGY.SILENT and not read_on then
-                    if not self:syncToProgress(remote) then return end
+                    self:syncToProgress(remote)
                     showSyncedMessage()
                     logger.dbg("CWNGSync: [Pull] end for", current_file, "auto-applied newer remote progress")
                 elseif self.settings.sync_forward ~= SYNC_STRATEGY.DISABLE then
@@ -2695,7 +2673,7 @@ function CWNGSync:getProgress(ensure_networking, interactive)
                 end
             else -- if not self_older then
                 if self.settings.sync_backward == SYNC_STRATEGY.SILENT and not read_on then
-                    if not self:syncToProgress(remote) then return end
+                    self:syncToProgress(remote)
                     showSyncedMessage()
                     logger.dbg("CWNGSync: [Pull] end for", current_file, "auto-applied older remote progress")
                 elseif self.settings.sync_backward ~= SYNC_STRATEGY.DISABLE then

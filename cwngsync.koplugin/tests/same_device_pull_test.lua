@@ -148,10 +148,7 @@ local function pull(opts)
         placeAnswered = function() end,
         openBookHasOwnPlace = function() return not opts.first_page end,
         startedAt = function(_, _, progress) return progress == opts.started_at end,
-        ui = { document = { info = { has_pages = false },
-            isXPointerInCurrentPage = function() return not opts.stuck end } },
-        exactPlaceUnavailable = function() seen.unavailable = true end,
-        syncToProgress = function(_, remote) seen.synced_to = remote return true end,
+        syncToProgress = function(_, remote) seen.synced_to = remote end,
     }, { __index = CWNGSync })
     if opts.sync_now then
         pressSyncNow(plugin)
@@ -166,20 +163,6 @@ local function ownPush(percentage, progress)
         device = THIS_MODEL, device_id = THIS_ID,
         percentage = percentage, progress = progress, timestamp = 10,
     }
-end
-
--- A previous release may have saved the target even though the book
--- opened at the beginning. A pull must still retry the exact position.
-do
-    local xp = "/body/DocFragment[9]/body/p[4]/text().7"
-    local opts = { first_page = true, local_progress = xp, stuck = true,
-        local_percent = 0.001, remote = ownPush(0.37, xp), sync_forward = 2 }
-    assertEqual(pull(opts).synced_to.progress, xp, "a stale XPointer is not proof of arrival")
-    opts.interactive, opts.local_percent, opts.local_progress = true, 0.37, "/body/other"
-    assertEqual(pull(opts).synced_to.progress, xp, "equal percentages do not identify a character")
-    opts.remote = { position_kind = "percentage", percentage = 0.37 }
-    local missing = pull(opts)
-    assert(missing.unavailable and not missing.synced_to, "no approximate jump on the first page")
 end
 
 -- The report, exactly: history wiped, manual pull.
