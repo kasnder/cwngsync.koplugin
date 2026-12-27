@@ -1,4 +1,4 @@
--- Book downloads outside KOReader's process, with a real fork, exec and pipe.
+-- Book downloads outside KOReader's process, with a real fork, exec and anonymous files.
 -- Needs LuaJIT, as KOReader has; elsewhere there is nothing to run.
 local has_ffi, ffi = pcall(require, "ffi")
 if not has_ffi or not pcall(require, "string.buffer") then
@@ -7,8 +7,7 @@ if not has_ffi or not pcall(require, "string.buffer") then
 end
 ffi.cdef[[
 int fork(void); void _exit(int); int waitpid(int, int *, int); int usleep(unsigned int);
-int pipe(int[2]); int close(int); int setpgid(int, int); int getpid(void); int kill(int, int);
-long write(int, const void *, unsigned long);
+int close(int); int setpgid(int, int); int getpid(void); int kill(int, int);
 int dup2(int, int); int fileno(void *); int execl(const char *, const char *, ...); int chdir(const char *);
 ]]
 local C = ffi.C
@@ -90,31 +89,21 @@ package.loaded["ui/uimanager"] = {
 }
 package.loaded["ffi/posix_h"] = true
 package.loaded["libs/libkoreader-lfs"] = { currentdir = function() return root end }
--- KOReader's ffi/util.runInSubProcess, "bidi" pipes included.
+-- KOReader's ffi/util.runInSubProcess.
 package.loaded["ffi/util"] = {
     runInSubProcess = function(fn, mode)
-        assert(mode == "bidi")
+        assert(not mode, "the UI must not feed the worker through a pipe")
         forks = forks + 1
-        local out, into = ffi.new("int[2]"), ffi.new("int[2]")
-        assert(C.pipe(out) == 0 and C.pipe(into) == 0)
         local pid = C.fork()
         if pid == 0 then
             C.setpgid(0, 0)
-            C.close(out[0])
-            C.close(into[1])
-            pcall(fn, C.getpid(), out[1], into[0])
+            pcall(fn, C.getpid())
             C._exit(0)
         end
-        C.close(out[1])
-        C.close(into[0])
-        return pid, out[0], into[1]
+        return pid
     end,
     isSubProcessDone = function(pid) return C.waitpid(pid, nil, 1) == pid end,
     terminateSubProcess = function(pid) C.kill(-pid, 9) end,
-    writeToFD = function(fd, data, close)
-        C.write(fd, data, #data)
-        if close then C.close(fd) end
-    end,
 }
 package.loaded.logger = {
     info = function() end,
@@ -261,6 +250,18 @@ assertEqual(table.concat(answers, " "),
     "each is answered, in the order asked")
 assertEqual(forks .. "/" .. blocking, "3/0", "none of them from KOReader")
 assertEqual(read(seen):find("on the command line", 1, true), nil, "without the password on a command line")
+
+-- A request larger than a typical pipe must already be readable in full at exec.
+setup([[
+assert(io.stdin:seek("end") > 65536)
+assert(io.stdin:seek("set", 0))
+]] .. WORKING)
+local large = string.rep("x", 128 * 1024)
+sync:get_progress("reader", "secret", large, "Kindle", "id", note("large"))
+assertEqual(#answers, 3, "the large request is pending")
+loop()
+assert(answers[4] == 'large={"asked":"GET ' .. large .. '"}', "the worker received the entire request")
+setup(WORKING)
 
 -- What goes out before the device sleeps cannot wait for a tick that may not come.
 answers = {}

@@ -101,7 +101,7 @@ end
 -- In the forked child: become ./luajit running cwng_child.lua. The job comes
 -- in on stdin. The reply goes to descriptor 3, not stdout: KOReader's modules
 -- print to that while they load.
-local function becomeChild(reply, output_fd, input_fd, dir)
+local function becomeChild(reply, request, dir)
     local ffi = require("ffi")
     local C = ffi.C
     require("ffi/posix_h")
@@ -109,9 +109,10 @@ local function becomeChild(reply, output_fd, input_fd, dir)
     local script = CHILD_SCRIPT
     if script:sub(1, 1) ~= "/" then script = dir .. "/" .. script end
     local luajit = dir .. "/luajit"
-    C.close(output_fd)
-    if C.chdir(dir) == 0 and C.dup2(input_fd, 0) >= 0 and C.dup2(C.fileno(reply), 3) >= 0 then
-        C.close(input_fd)
+    local input_fd, reply_fd = C.fileno(request), C.fileno(reply)
+    if C.chdir(dir) == 0 and C.dup2(input_fd, 0) >= 0 and C.dup2(reply_fd, 3) >= 0 then
+        if input_fd > 3 then C.close(input_fd) end
+        if reply_fd > 3 then C.close(reply_fd) end
         C.execl(luajit, luajit, script, nil)
     end
     C._exit(127)
@@ -122,18 +123,24 @@ local function start(job)
     local message = require("string.buffer").encode(job)
     local reply = io.tmpfile()
     if not reply then return nil end
+    -- A large inventory can fill a pipe and hold the UI until the child reads.
+    -- Give the child a rewound anonymous file instead.
+    local request = io.tmpfile()
+    if not request or not request:write(message) or not request:seek("set", 0) then
+        if request then request:close() end
+        reply:close()
+        return nil
+    end
     local dir = root
-    local ok, pid, output_fd, input_fd = pcall(ffiUtil.runInSubProcess,
-        function(_, child_write_fd, child_read_fd)
-            becomeChild(reply, child_write_fd, child_read_fd, dir)
-        end, "bidi")
+    local ok, pid = pcall(ffiUtil.runInSubProcess, function()
+        becomeChild(reply, request, dir)
+    end)
+    request:close()
     pid = ok and tonumber(pid)
     if not pid or pid <= 0 then
         reply:close()
         return nil
     end
-    require("ffi").C.close(output_fd)
-    ffiUtil.writeToFD(input_fd, message, true)
     return pid, reply
 end
 
