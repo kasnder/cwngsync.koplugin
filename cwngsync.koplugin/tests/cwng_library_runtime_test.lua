@@ -1157,7 +1157,7 @@ local function deviceWithBooksFolder()
     function runtime:refreshLibraryViews() end
     function runtime:applyLibraryCollections() end
     function runtime:getDocumentContentDigest(path) return device.read(path) end
-    function runtime:startCopyAtSavedPlace(path) device.placed = path end
+    function runtime:startCopyAtSavedPlace(path, progress) device.placed, device.progress = path, progress end
     device.runtime, device.state = runtime, state
     function device.run()
         while #ticks > 0 do table.remove(ticks, 1)() end
@@ -1215,7 +1215,9 @@ local function testDownloadedBooksLiveInTheFolderTheReaderChose()
     assertEqual(d.online.home_dir, d.books, "KOReader's own browser opens on the books")
 
     sidecars[cover(2)] = { data = { percent_finished = 0.7, annotations = {} } }
+    d.state.manifest[2].progress = 0.37
     local _, opened = d.runtime:downloadLibraryBook(2, cover(2))
+    assertEqual(d.progress, 0.37, "carry the library percentage into the downloaded copy")
     assertEqual(opened, book(2), "a book opened from its cover is downloaded there")
     assertEqual(d.placed, book(2), "and starts at the place saved for it")
     assertEqual(sidecars[book(2)] and sidecars[book(2)].data.percent_finished, 0.7, "and takes over the place its cover kept")

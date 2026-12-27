@@ -56,8 +56,8 @@ local WIFI_RETRY_INTERVAL = 10 * 60
 
 -- One delivery run at a time, whichever plugin instance (library or reader)
 -- started it.
--- started_at: file -> the saved place its new copy was given.
-local shared = { plugin = nil, started_at = {} }
+local shared = { plugin = nil }
+local COPY_PLACE = "cwngsync_copy_place"
 
 local function readerInstance()
     local ReaderUI = package.loaded["apps/reader/readerui"]
@@ -345,9 +345,9 @@ end
 -- A copy that has just arrived opens at the place the account last read,
 -- as the copy it replaces did. Without this it opens on page 1, and the first
 -- pages turned in it, offline perhaps, become the newest place (#2501).
--- A place kept here, a finished book and a place this engine can't resolve
--- are left alone; opening the book online still offers what the server has.
-function AutoSync:startCopyAtSavedPlace(file)
+-- Keep the locator separate until the engine can validate it. Writing
+-- last_xpointer before the first open also selects KOReader's legacy DOM.
+function AutoSync:startCopyAtSavedPlace(file, cover_percentage)
     if not self.settings.auto_sync or not self:isConfigured() then return end
     if self.settings.sync_forward == self.SYNC_STRATEGY.DISABLE then return end
     local placed, err = pcall(function()
@@ -357,33 +357,50 @@ function AutoSync:startCopyAtSavedPlace(file)
         local digest = self:getDocumentDigest(file)
         if not digest then return end
         local concerned = self:stillConcerned()
-        local function place(progress, percentage)
-            -- Opened while the server was asked: it is read on from there.
+        local function remember(body)
             local reader = readerInstance()
             if not concerned() or reader and reader.document and reader.document.file == file then return end
-            percentage = tonumber(percentage)
-            if progress == nil or not percentage or percentage <= 0 or percentage >= 1 then return end
-            self:applyProgressToBook(file, progress, percentage)
-            shared.started_at[file] = tostring(progress)
+            local remote = SyncLogic.resolveRemotePosition(body)
+            -- Cover progress only tells us to warn if the exact place is missing.
+            local fraction = remote.percentage or SyncLogic.validWirePercentage(cover_percentage)
+            if not fraction or fraction <= 0 or fraction >= 1 then return end
+            local settings = DocSettings:open(file)
+            settings:saveSetting(COPY_PLACE, {
+                owner = self:accountOwner(), digest = digest,
+                progress = remote.kind == "locator" and remote.progress or nil,
+            })
+            settings:flush()
         end
-        -- Read here in another copy and not sent yet: newer than the server's.
         local waiting = self:readPending()[digest]
         if waiting and waiting.progress ~= nil and waiting.percentage ~= nil then
-            return place(waiting.progress, waiting.percentage)
+            return remember(waiting)
         end
         self:newSyncClient():get_progress(self.settings.username, self.settings.password,
             digest, Device.model, self.device_id, function(ok, body)
-                body = ok and decodeBody(body)
-                local remote = SyncLogic.resolveRemotePosition(body)
-                if remote.kind == "locator" then place(remote.progress, remote.percentage) end
+                remember(ok and decodeBody(body))
             end, "wait", SyncLogic.progressContentDigest(self, digest, file))
     end)
     if not placed then logger.warn("CWNGSync: could not place a new copy", file, err) end
 end
 
--- Whether a new copy of `file` was started at this very place.
+function AutoSync:finishCopyPlacement(file)
+    local settings = self.ui.doc_settings
+    local place = settings and settings:readSetting(COPY_PLACE)
+    if type(place) ~= "table" then return end
+    settings:delSetting(COPY_PLACE)
+    if not self.settings.auto_sync or self.settings.sync_forward == self.SYNC_STRATEGY.DISABLE
+            or place.owner ~= self:accountOwner() or place.digest ~= self:getDocumentDigest()
+            or not self:onFirstPage() then return end
+    self.copy_file = file
+    if place.progress == nil then
+        self:exactPlaceUnavailable()
+    elseif self:syncToProgress({ kind = "locator", progress = place.progress }) then
+        self.copy_start = tostring(place.progress)
+    end
+end
+
 function AutoSync:startedAt(file, progress)
-    return progress ~= nil and shared.started_at[file] == tostring(progress)
+    return progress ~= nil and self.copy_file == file and self.copy_start == tostring(progress)
 end
 
 -- Capture and deliver during normal use or on an explicit push.

@@ -45,11 +45,13 @@ local function fromMain(...)
     end
     chunk[#chunk + 1] = "return CWNGSync"
     return assert(load(table.concat(chunk, "\n"), "main", "t",
-        setmetatable({ SyncLogic = SyncLogic, logger = package.loaded["logger"] }, { __index = _G })))()
+        setmetatable({ SyncLogic = SyncLogic, logger = package.loaded["logger"],
+            NetworkMgr = { isConnected = function() return false end },
+            Event = { new = function(_, name, value) return { name, value } end } }, { __index = _G })))()
 end
-local Main = fromMain("wasReadHere", "applyProgressToBook")
+local Main = fromMain("wasReadHere", "onReaderReady", "syncToProgress")
 
-local PLACE = "/body/DocFragment[9]/body/p[4]/text().0"
+local PLACE = "/body/DocFragment[9]/body/p[4]/text().17"
 
 -- A copy of a book arrives. Returns its sidecar, how often the server was
 -- asked, and the plugin.
@@ -65,13 +67,13 @@ local function arrive(opts)
         SYNC_STRATEGY = { PROMPT = 1, SILENT = 2, DISABLE = 3 },
         device_id = "kobo-id",
         isConfigured = function() return true end,
+        accountOwner = function(self) return self.settings.username end,
         getDocumentDigest = function() return "digest" end,
         getDocumentContentDigest = function(_, path)
             if path == file then return string.rep("a", 32) end
         end,
         readPending = function() return opts.pending or {} end,
         wasReadHere = Main.wasReadHere,
-        applyProgressToBook = Main.applyProgressToBook,
         newSyncClient = function()
             return { get_progress = function(_, _, _, digest, _, _, callback, inline, content_digest)
                 asked = asked + 1
@@ -82,7 +84,42 @@ local function arrive(opts)
             end }
         end,
     }, { __index = AutoSync })
-    plugin:startCopyAtSavedPlace(file)
+    plugin:startCopyAtSavedPlace(file, opts.cover)
+    -- The file manager downloads the book, then a different plugin instance opens it.
+    local page = opts.page or 1
+    local xp = "/body/start"
+    local paged = opts.paged or false
+    plugin = setmetatable({
+        settings = plugin.settings, SYNC_STRATEGY = plugin.SYNC_STRATEGY,
+        accountOwner = plugin.accountOwner,
+        isConfigured = plugin.isConfigured,
+        registerEvents = quiet, recordOpenedAnnotations = quiet, askForPlace = quiet,
+        rescueOpenedPlaceholder = quiet, markOpened = quiet,
+        getCurrentDocumentFile = function() return file end,
+        hasCurrentDocument = function() return true end,
+        getDocumentDigest = function() return "digest" end,
+        getLastProgress = function() return paged and page or xp end,
+        getLastPercent = function() return page / 100 end,
+        ui = {
+            doc_settings = DocSettings:open(file),
+            document = {
+                info = { has_pages = paged, number_of_pages = 100 },
+                isXPointerInDocument = function(_, value) return value:match("^/body/") ~= nil end,
+                isXPointerInCurrentPage = function(_, value) return page == 42 and xp == value end,
+            },
+            getCurrentPage = function() return page end,
+            handleEvent = function(_, event)
+                assertEqual(event[1], paged and "GotoPage" or "GotoXPointer", "only exact navigation")
+                plugin.jumped = event[2]
+                xp = event[2]
+                if not opts.stuck then page = paged and event[2] or 42 end
+            end,
+        },
+        exactPlaceUnavailable = function(self) self.warned = true return false end,
+        syncToProgress = Main.syncToProgress,
+    }, { __index = AutoSync })
+    if opts.switch then plugin.settings.username = "other" end
+    Main.onReaderReady(plugin)
     return sidecars[file], asked, plugin, file
 end
 
@@ -92,18 +129,38 @@ local function saved(fields)
     return body
 end
 
--- The report: this device's own place, and the percentage the cover showed.
-local sidecar, _, plugin, file = arrive({ remote = saved(), sidecar = { percent_finished = 0.2 } })
-assertEqual(sidecar.last_xpointer, PLACE, "the new copy opens at the saved place")
-assertEqual(sidecar.percent_finished, 0.2, "with its percentage")
-assertEqual(plugin:startedAt(file, PLACE), true, "so opening it does not ask to go there again")
-assertEqual(plugin:startedAt(file, "/body/elsewhere"), false, "a place from elsewhere is still offered")
+local sidecar, _, plugin, file = arrive({ remote = saved({ percentage = 0.37 }), cover = 0.37 })
+assertEqual(sidecar.last_xpointer, nil, "no unverified locator in KOReader settings")
+assertEqual(plugin.jumped, PLACE, "the reader receives the exact character offset")
+assertEqual(plugin.opened_progress, PLACE, "the verified destination becomes the opening position")
+assertEqual(plugin:captureOpenBook(false), nil, "closing without reading sends nothing")
+assertEqual(plugin:startedAt(file, PLACE), true, "only the verified position is remembered")
+assertEqual(plugin:startedAt(file, "/body/elsewhere"), false, "another position remains eligible")
+assertEqual(sidecar.cwngsync_copy_place, nil, "consume the position once")
 
-sidecar = arrive({ remote = saved(), matching = "filename", expected_digest = string.rep("a", 32) })
-assertEqual(sidecar.last_xpointer, PLACE, "a filename-matched copy asks for its own file")
-
-sidecar = arrive({ remote = saved({ progress = "57" }) })
-assertEqual(sidecar.last_page, 57, "a PDF opens on the saved page")
+local function jump(opts)
+    opts.cover = 0.37
+    local _, _, reader = arrive(opts)
+    return reader.jumped
+end
+assertEqual(jump({remote = saved(), matching = "filename", expected_digest = string.rep("a", 32)}), PLACE,
+    "a filename-matched copy asks for its own file")
+assertEqual(jump({ remote = saved({ progress = "57" }), paged = true }), 57, "a PDF opens on the exact page")
+assertEqual(jump({ remote = saved({ progress = "101" }), paged = true }), nil, "an invalid page is rejected")
+assertEqual(jump({ remote = saved({ progress = "57" }) }), nil, "a page is not an EPUB locator")
+assertEqual(jump({ remote = saved(), page = 15 }), nil, "do not replace reading since download")
+assertEqual(jump({ remote = saved(), switch = true }), nil, "a different account cannot inherit the place")
+for _, opts in ipairs({
+    { cover = 0.37 },
+    { remote = saved({ position_kind = "percentage", progress = "cwng:percentage" }) },
+    { remote = saved({ progress = "unresolvable" }) },
+    { remote = saved(), stuck = true },
+}) do
+    local _, _, reader, path = arrive(opts)
+    assert(reader.warned, "a missing or failed exact position is reported")
+    assert(not reader:startedAt(path, PLACE), "a failed jump must not suppress a retry")
+    assertEqual(reader:captureOpenBook(false), nil, "a failed jump is not new reading")
+end
 
 local asked
 sidecar, asked = arrive({ remote = saved(), sidecar = { last_xpointer = "/body/mine" } })
@@ -121,13 +178,13 @@ sidecar = arrive({ remote = saved({ percentage = 1 }) })
 assertEqual(sidecar.last_xpointer, nil, "a place at the very end is not where to begin")
 
 sidecar = arrive({ remote = saved({ position_kind = "percentage", progress = "cwng:percentage" }) })
-assertEqual(sidecar.last_xpointer, nil, "a bare percentage is left for when the book is open")
+assertEqual(sidecar.last_xpointer, nil, "a bare percentage is not a locator")
 assertEqual(sidecar.percent_finished, nil, "and nothing claims the copy was read that far")
 sidecar = arrive({ remote = nil })
 assertEqual(sidecar.last_xpointer, nil, "no answer leaves the new copy as it is")
 
-sidecar, asked = arrive({ remote = saved(), pending = { digest = { progress = "/body/later", percentage = 0.5 } } })
-assertEqual(sidecar.last_xpointer, "/body/later", "reading still waiting to be sent is the newer place")
+sidecar, asked, plugin = arrive({ remote = saved(), pending = { digest = { progress = "/body/later", percentage = 0.5 } } })
+assertEqual(plugin.jumped, "/body/later", "reading still waiting to be sent is the newer place")
 assertEqual(asked, 0, "and needs no answer from the server")
 
 sidecar, asked = arrive({ remote = saved(), auto_sync = false })
@@ -138,7 +195,7 @@ assertEqual(asked, 0, "or when newer places are not wanted")
 -- Whether an open book has a place to protect.
 local page = 1
 local open = setmetatable({ ui = { getCurrentPage = function() return page end },
-    getLastProgress = function() return "p" .. page end }, { __index = AutoSync })
+    getLastProgress = function() return paged and page or xp end }, { __index = AutoSync })
 open:recordOpenedPosition()
 assertEqual(open:openBookHasOwnPlace(), false, "a copy opened on page 1 has none")
 page = 4
