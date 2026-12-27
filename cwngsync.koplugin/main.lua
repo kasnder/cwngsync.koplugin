@@ -1698,14 +1698,19 @@ function CWNGSync:syncDeviceCapabilities(interactive, ensure_networking)
     drainDeletions(50)
 end
 
+local function receiptKey(self, delivery_id)
+    return self:accountOwner() .. ":" .. tostring(delivery_id)
+end
+
 function CWNGSync:getDeliveryReceipt(delivery_id)
     local receipts = G_reader_settings:readSetting(DELIVERY_RECEIPTS_KEY) or {}
-    return receipts[tostring(delivery_id)]
+    return receipts[receiptKey(self, delivery_id)]
 end
 
 function CWNGSync:persistDeliveryReceipt(receipt)
     local receipts = G_reader_settings:readSetting(DELIVERY_RECEIPTS_KEY) or {}
-    receipts[tostring(receipt.delivery_id)] = receipt
+    receipts[tostring(receipt.delivery_id)] = nil -- Legacy receipts have no owner.
+    receipts[receiptKey(self, receipt.delivery_id)] = receipt
     G_reader_settings:saveSetting(DELIVERY_RECEIPTS_KEY, receipts)
     if G_reader_settings.flush then
         local ok, error_message = pcall(G_reader_settings.flush, G_reader_settings)
@@ -1716,7 +1721,7 @@ end
 
 function CWNGSync:clearDeliveryReceipt(delivery_id)
     local receipts = G_reader_settings:readSetting(DELIVERY_RECEIPTS_KEY) or {}
-    receipts[tostring(delivery_id)] = nil
+    receipts[receiptKey(self, delivery_id)] = nil
     G_reader_settings:saveSetting(DELIVERY_RECEIPTS_KEY, receipts)
     if G_reader_settings.flush then
         pcall(G_reader_settings.flush, G_reader_settings)
@@ -1954,6 +1959,7 @@ function CWNGSync:collectDeliveries(
             installed.size,
             installed.mtime,
             function(completed, _complete_body, complete_reason)
+                if not concerned() then return releaseCollection() end
                 if not completed then
                     logger.warn("CWNGSync: queued book completion failed",
                         complete_reason or "unknown error")

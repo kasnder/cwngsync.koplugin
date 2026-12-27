@@ -370,4 +370,17 @@ do
     assert(#r:getInventoryBooks() == 3, 'the library folder is reported whole, as before')
     env.require = original
 end
+do
+    local a = instance({ server = "https://one", username = "ann" })
+    local b = instance({ server = "https://one", username = "bob" })
+    local c = instance({ server = "https://two", username = "ann" })
+    local receipt = { delivery_id = 9 }
+    data.cwngsync_delivery_receipts = { ["9"] = receipt }
+    assert(not a:getDeliveryReceipt(9), "legacy receipts have no known owner")
+    assert(a:persistDeliveryReceipt(receipt))
+    assert(not b:getDeliveryReceipt(9) and not c:getDeliveryReceipt(9))
+    assert(b:persistDeliveryReceipt({ delivery_id = 9 }))
+    b:clearDeliveryReceipt(9)
+    assert(not b:getDeliveryReceipt(9) and a:getDeliveryReceipt(9) == receipt)
+end
 print('device report tests passed')

@@ -78,6 +78,14 @@ local function testInterruptedAfterRenameReusesOneAtomicFile()
     assertEqual(downloads, 1, "one delivery produces one downloaded file")
     assertEqual(retried.path, installed.path, "the retry acknowledges the same path")
     assertEqual(retried.reused, true, "the retry is identified as receipt reuse")
+
+    delivery.checksum = "digest:replaced-bytes"
+    opts.download = function(path)
+        files[path] = "replaced-bytes"
+        return true, 14, delivery.checksum
+    end
+    assert(Delivery.install(delivery, root, opts))
+    assertEqual(files[installed.path], "replaced-bytes", "a changed checksum requires a new download")
 end
 
 local function testTruncatedDownloadNeverReachesTheFinalPath()

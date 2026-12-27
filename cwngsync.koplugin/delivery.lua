@@ -24,6 +24,10 @@ local function receiptMatches(receipt, delivery, path, opts)
             or type(receipt.checksum) ~= "string" then
         return false
     end
+    if type(delivery.checksum) == "string" and delivery.checksum ~= ""
+            and delivery.checksum ~= receipt.checksum then
+        return false
+    end
     local attributes = opts.attributes(path)
     if type(attributes) ~= "table" or attributes.size ~= receipt.size then
         return false
